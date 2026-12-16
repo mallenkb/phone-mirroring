@@ -48,8 +48,13 @@ args=(
   "--download-url-prefix" "$DOWNLOAD_PREFIX"
   "--link" "$RELEASE_LINK"
   "--maximum-versions" "${SPARKLE_MAXIMUM_VERSIONS:-3}"
-  "$OUT_DIR"
 )
+# Build 47 changed the bundle ID and signing team. Send earlier installations
+# to the release page for the one-time manual upgrade, including skipped builds.
+if [[ "$(defaults read "$APP_IN/Contents/Info" CFBundleIdentifier)" == com.mallenkb.PhoneRelay.macOS ]]; then
+  args+=("--informational-update-versions" "<47")
+fi
+args+=("$OUT_DIR")
 
 echo "Generating Sparkle appcast in $OUT_DIR"
 if [ -n "${SPARKLE_PRIVATE_KEY:-}" ]; then

@@ -457,7 +457,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
 
     private static func applyCurrentThemeDockIconStatic() {
         if let appURL = NSWorkspace.shared.urlForApplication(
-            withBundleIdentifier: "com.mallenkb.PhoneRelay"
+            withBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.mallenkb.PhoneRelay.macOS"
         ) {
             NSApp.applicationIconImage = NSWorkspace.shared.icon(forFile: appURL.path)
             return

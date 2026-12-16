@@ -54,6 +54,7 @@ jobs:
       - name: Ad-hoc sign Xcode release artifact
         run: |
           APP=".build/XcodeDerivedData/Build/Products/Release/PhoneRelay.app"
+          codesign --force --options runtime --sign - "$APP/Contents/Resources/bin/adb"
           codesign --force --deep --options runtime --sign - "$APP"
           codesign \
             --force \

@@ -58,7 +58,8 @@ enum PhoneFileBrowserService {
     /// `..` would resolve to a different directory than the one shown, so a
     /// rename to ".." could move the entry out of the allowed roots.
     nonisolated static func isValidEntryName(_ name: String) -> Bool {
-        !name.isEmpty && !name.contains("/") && name != "." && name != ".."
+        !name.isEmpty && !name.contains("/") && !name.contains("\0")
+            && !name.contains(where: \.isNewline) && name != "." && name != ".."
     }
 
     // MARK: - Shell quoting
@@ -101,10 +102,9 @@ enum PhoneFileBrowserService {
             timeout: timeout
         )
         guard result.succeeded else { return nil }
-        let lines = result.output
-            .split(whereSeparator: \.isNewline)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        // Whitespace is part of a filename. Trimming it can redirect a pull
+        // or a folder operation to a different, similarly named item.
+        let lines = result.output.split(whereSeparator: \.isNewline).map(String.init)
         guard lines.count == 1, isPathAllowed(lines[0]) else { return nil }
         return lines[0]
     }
@@ -237,8 +237,7 @@ enum PhoneFileBrowserService {
         let lines = output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
             .map { $0.replacingOccurrences(of: "\r", with: "") }
         guard let listStart = lines.firstIndex(of: listingMarker),
-              let resolved = lines[..<listStart].last(where: { !$0.isEmpty })?
-                .trimmingCharacters(in: .whitespaces),
+              let resolved = lines[..<listStart].last(where: { !$0.isEmpty }),
               isPathAllowed(resolved)
         else { return nil }
 
@@ -353,6 +352,13 @@ enum PhoneFileBrowserService {
         var message: String
     }
 
+    /// A pre-existing destination may be a file, directory or dangling link.
+    /// Don't let a copy replace it or silently merge into it.
+    nonisolated private static func destinationGuard(_ path: String) -> String {
+        let quoted = shellQuoted(path)
+        return "if [ -e \(quoted) ] || [ -L \(quoted) ]; then echo 'An item with that name already exists.'; exit 1; fi"
+    }
+
     /// `adb push` — paths are passed natively to adb (no remote shell), so
     /// they are NOT quoted.
     nonisolated static func push(
@@ -363,11 +369,42 @@ enum PhoneFileBrowserService {
         guard let resolvedDirectory = resolvedAllowedPath(serial: serial, path: remoteDirectory) else {
             return OperationOutcome(succeeded: false, message: "Destination not allowed")
         }
-        let result = Tooling.runResult(
+        let name = (localPath as NSString).lastPathComponent
+        guard isValidEntryName(name) else {
+            return OperationOutcome(succeeded: false, message: "Invalid file name")
+        }
+        // Stage on the same volume. A file can appear while adb is copying.
+        let staging = joined(resolvedDirectory, ".phonerelay-upload-\(UUID().uuidString)")
+        let destination = joined(resolvedDirectory, name)
+        let prepare = destinationGuard(destination) + "; mkdir " + shellQuoted(staging)
+        let check = Tooling.runResult(
+            "adb", arguments: ["-s", serial, "shell", prepare],
+            timeout: 5
+        )
+        guard check.succeeded else {
+            return OperationOutcome(succeeded: false, message: oneLine(check.output))
+        }
+        defer {
+            _ = Tooling.runResult("adb", arguments: [
+                "-s", serial, "shell", "rm -rf " + shellQuoted(staging)
+            ], timeout: 30)
+        }
+        let upload = Tooling.runResult(
             "adb",
-            arguments: ["-s", serial, "push", localPath, resolvedDirectory + "/"],
+            arguments: ["-s", serial, "push", localPath, staging + "/"],
             timeout: 600
         )
+        guard upload.succeeded else {
+            return OperationOutcome(succeeded: false, message: oneLine(upload.output))
+        }
+        // mv -n can report success when it skips an existing destination.
+        let source = shellQuoted(joined(staging, name))
+        let commit = """
+        \(destinationGuard(destination))
+        mv -n \(source) \(shellQuoted(resolvedDirectory + "/")) || exit 1
+        if [ -e \(source) ] || [ -L \(source) ]; then echo 'An item with that name already exists.'; exit 1; fi
+        """
+        let result = Tooling.runResult("adb", arguments: ["-s", serial, "shell", commit], timeout: 30)
         return OperationOutcome(succeeded: result.succeeded, message: oneLine(result.output))
     }
 
@@ -461,7 +498,7 @@ enum PhoneFileBrowserService {
         let result = Tooling.runResult(
             "adb",
             arguments: [
-                "-s", serial, "shell", "mv",
+                "-s", serial, "shell", destinationGuard(destination) + "; mv",
                 shellQuoted(remotePath), shellQuoted(destination)
             ],
             timeout: 30
@@ -485,19 +522,20 @@ enum PhoneFileBrowserService {
         guard lexicalDestination != remotePath, directory != remotePath else {
             return OperationOutcome(succeeded: true, message: "")
         }
-        guard resolvedAllowedPath(serial: serial, path: remotePath) != nil,
+        guard let source = resolvedAllowedPath(serial: serial, path: remotePath),
               let resolvedDirectory = resolvedAllowedPath(serial: serial, path: directory)
         else {
             return OperationOutcome(succeeded: false, message: "Path not allowed")
         }
         let destination = joined(resolvedDirectory, name)
-        guard isPathAllowed(destination) else {
+        guard isPathAllowed(destination), resolvedDirectory != source,
+              !resolvedDirectory.hasPrefix(source + "/") else {
             return OperationOutcome(succeeded: false, message: "Path not allowed")
         }
         let command = copy ? ["cp", "-r"] : ["mv"]
         let result = Tooling.runResult(
             "adb",
-            arguments: ["-s", serial, "shell"] + command + [
+            arguments: ["-s", serial, "shell", destinationGuard(destination) + ";"] + command + [
                 shellQuoted(remotePath), shellQuoted(destination)
             ],
             timeout: 300

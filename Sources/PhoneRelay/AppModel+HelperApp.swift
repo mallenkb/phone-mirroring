@@ -71,8 +71,7 @@ extension AppModel {
         guard backgroundServicesEnabled,
               !connectionCoordinator.helperPermissionCheckedSerials.contains(serial)
         else { return }
-        connectionCoordinator.helperPermissionCheckedSerials.insert(serial)
-        runHelperSetup(serial: serial, installIfMissing: installsHelperWhenPhoneConnects)
+        runHelperSetup(serial: serial)
     }
 
     /// "Install now" in Settings: opts in and installs on the connected phone.
@@ -82,67 +81,107 @@ extension AppModel {
             helperAppStatus = .unknown
             return
         }
-        runHelperSetup(serial: serial, installIfMissing: true)
+        connectionCoordinator.helperPermissionCheckedSerials.remove(serial)
+        runHelperSetup(serial: serial)
     }
 
-    private func runHelperSetup(serial: String, installIfMissing: Bool) {
+    private func updateHelperStatus(_ status: HelperAppStatus, serial: String) {
+        guard helperTargetSerial == serial else { return }
+        helperAppStatus = status
+    }
+
+    typealias HelperCommand = @Sendable ([String], TimeInterval) -> Tooling.RunResult
+
+    private func runHelperSetup(serial: String) {
+        runHelperSetup(serial: serial, command: { [adb] in adb.runResult($0, timeout: $1) })
+    }
+
+    func runHelperSetup(serial: String, command: @escaping HelperCommand) {
         guard connectionCoordinator.helperSetupTask == nil else { return }
-        let adb = self.adb
+        // A busy worker hasn't checked the other phones in this refresh.
+        connectionCoordinator.helperPermissionCheckedSerials.insert(serial)
         let apk = Self.bundledHelperAPKURL
         connectionCoordinator.helperSetupTask = Task { [weak self] in
-            defer { self?.connectionCoordinator.helperSetupTask = nil }
-            let installed = await Task.detached(priority: .utility) {
-                Self.isHelperInstalled(packageListOutput: adb.run(
+            defer {
+                self?.connectionCoordinator.helperSetupTask = nil
+                if Task.isCancelled {
+                    self?.connectionCoordinator.helperPermissionCheckedSerials.remove(serial)
+                    self?.updateHelperStatus(.unknown, serial: serial)
+                } else if let self, let next = self.latestAuthorizedADBDevices.first(where: {
+                    !self.connectionCoordinator.helperPermissionCheckedSerials.contains($0.serial)
+                }) {
+                    self.runHelperSetup(serial: next.serial, command: command)
+                }
+            }
+            guard !Task.isCancelled else { return }
+            let packages = await Task.detached(priority: .utility) {
+                command(
                     ["-s", serial, "shell", "pm", "list", "packages", Self.helperPackageName],
-                    timeout: 4
-                ))
+                    4
+                )
             }.value
             guard let self, !Task.isCancelled else { return }
+            guard packages.succeeded else {
+                self.updateHelperStatus(.failed("Android did not return the package list"), serial: serial)
+                return
+            }
 
-            if !installed {
-                guard installIfMissing else {
-                    self.helperAppStatus = .notInstalled
+            if !Self.isHelperInstalled(packageListOutput: packages.output) {
+                guard self.installsHelperWhenPhoneConnects else {
+                    self.updateHelperStatus(.notInstalled, serial: serial)
                     return
                 }
                 guard let apk else {
-                    self.helperAppStatus = .failed("the helper isn't bundled with this build")
+                    self.updateHelperStatus(.failed("the helper isn't bundled with this build"), serial: serial)
                     return
                 }
-                self.helperAppStatus = .installing
+                self.updateHelperStatus(.installing, serial: serial)
                 let output = await Task.detached(priority: .utility) {
-                    adb.run(["-s", serial, "install", "-r", apk.path], timeout: 60)
+                    command(["-s", serial, "install", "-r", apk.path], 60).output
                 }.value
                 guard !Task.isCancelled else { return }
                 guard Self.adbInstallSucceeded(output) else {
                     let reason = output.split(whereSeparator: \.isNewline).last.map(String.init) ?? "unknown error"
-                    Logger.log("Phone Relay Helper install failed on \(serial): \(reason)")
-                    self.helperAppStatus = .failed(reason)
+                    Logger.log("Phone Relay Helper install failed", fields: [
+                        .privateValue("serial", serial), .privateValue("reason", reason)
+                    ])
+                    self.updateHelperStatus(.failed(reason), serial: serial)
                     return
                 }
-                Logger.log("Phone Relay Helper installed on \(serial)")
+                Logger.log("Phone Relay Helper installed", fields: [.privateValue("serial", serial)])
             }
 
-            self.helperAppStatus = .needsPermission
-            let granted = await Task.detached(priority: .utility) { () -> Bool in
-                let dump = adb.run(["-s", serial, "shell", "dumpsys", "package", Self.helperPackageName], timeout: 6)
-                if Self.isHelperPermissionGranted(dumpsysPackageOutput: dump) { return true }
-                let result = adb.runResult(
-                    ["-s", serial, "shell", "pm", "grant", Self.helperPackageName, Self.writeSecureSettingsPermission],
-                    timeout: 6
-                )
-                Logger.log("Phone Relay Helper permission grant on \(serial): \(result.succeeded ? "granted" : "failed \(result.output.trimmingCharacters(in: .whitespacesAndNewlines))")")
-                return result.succeeded
+            self.updateHelperStatus(.needsPermission, serial: serial)
+            var granted = await Task.detached(priority: .utility) {
+                let dump = command(["-s", serial, "shell", "dumpsys", "package", Self.helperPackageName], 6).output
+                return Self.isHelperPermissionGranted(dumpsysPackageOutput: dump)
             }.value
             guard !Task.isCancelled else { return }
+            if !granted {
+                granted = await Task.detached(priority: .utility) {
+                    let result = command(
+                        ["-s", serial, "shell", "pm", "grant", Self.helperPackageName, Self.writeSecureSettingsPermission],
+                        6
+                    )
+                    Logger.log("Phone Relay Helper permission grant", fields: [
+                        .privateValue("serial", serial),
+                        .publicValue("granted", String(result.succeeded))
+                    ])
+                    return result.succeeded
+                }.value
+                guard !Task.isCancelled else { return }
+            }
             if granted {
                 // Start it once so it registers its Wi-Fi callback and turns
                 // Wireless debugging on now, not only after the next reboot.
-                _ = await Task.detached(priority: .utility) {
-                    adb.run(["-s", serial, "shell", "am", "broadcast", "-n", "\(Self.helperPackageName)/.BootReceiver"], timeout: 6)
+                // The ordered broadcast waits for the receiver's 2s and 8s delays.
+                let started = await Task.detached(priority: .utility) {
+                    command(["-s", serial, "shell", "am", "broadcast", "-n", "\(Self.helperPackageName)/.BootReceiver"], 15).succeeded
                 }.value
-                self.helperAppStatus = .ready
+                guard !Task.isCancelled else { return }
+                self.updateHelperStatus(started ? .ready : .failed("Android did not confirm helper startup"), serial: serial)
             } else {
-                self.helperAppStatus = .failed("Android refused the permission")
+                self.updateHelperStatus(.failed("Android refused the permission"), serial: serial)
             }
         }
     }

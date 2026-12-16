@@ -91,6 +91,17 @@ final class WiFiAddressRecoveryTests: XCTestCase {
         XCTAssertEqual(prefixes, ["10.0.3."])
     }
 
+    func testSubnetPrefixesLimitExpansionAndHandleLastIPv4Block() {
+        XCTAssertEqual(
+            WiFiAddressRecovery.subnetPrefixes(forIPv4: "10.2.3.4", netmask: "0.0.0.0"),
+            ["10.2.3."]
+        )
+        XCTAssertEqual(
+            WiFiAddressRecovery.subnetPrefixes(forIPv4: "255.255.255.1", netmask: "255.255.255.0"),
+            ["255.255.255."]
+        )
+    }
+
     func testSubnetPrefixesPrioritizeLastKnownThenDedupe() {
         let prefixes = WiFiAddressRecovery.subnetPrefixes(
             lastKnownIP: "192.168.1.50:5555",
@@ -181,6 +192,20 @@ final class WiFiAddressRecoveryTests: XCTestCase {
         )
         XCTAssertNil(match)
         XCTAssertTrue(dialed.all.contains(["disconnect", "192.168.1.4:5555"]))
+    }
+
+    func testMatchingModelCannotOverrideDifferentUSBSerial() async {
+        let match = await WiFiAddressRecovery.matchByADBIdentity(
+            openHosts: ["192.168.1.4"],
+            target: .init(macAddress: nil, usbSerial: "R5CT1234", displayName: "SM-S906B", lastKnownIP: nil),
+            port: 5555,
+            runADB: { arguments, _ in
+                if arguments.first == "connect" { return "connected to 192.168.1.4:5555" }
+                if arguments.contains("ro.serialno") { return "SOMEONE-ELSE" }
+                return "SM-S906B"
+            }
+        )
+        XCTAssertNil(match)
     }
 
     func testMatchByADBIdentityStopsAtTimeBudget() async {

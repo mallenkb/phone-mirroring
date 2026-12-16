@@ -103,6 +103,11 @@ final class ScrcpyVideoStream {
     var onControl: ControlHandler?
     var onAudioPacket: AudioHandler?
     var onError: ErrorHandler?
+#if DEBUG
+    var onListeningForTesting: ((UInt16) -> Void)?
+    var onListenerCancelledForTesting: (() -> Void)?
+    var onDisabledAudioClosedForTesting: (() -> Void)?
+#endif
 
     init(port: UInt16, expectsAudio: Bool = false) {
         self.port = port
@@ -133,12 +138,20 @@ final class ScrcpyVideoStream {
             self?.accept(connection: connection)
         }
         listener.stateUpdateHandler = { [weak self] state in
+#if DEBUG
+            if case .ready = state, let port = self?.listener?.port {
+                self?.onListeningForTesting?(port.rawValue)
+            }
+            if case .cancelled = state {
+                self?.onListenerCancelledForTesting?()
+            }
+#endif
             if case .failed(let error) = state {
                 self?.onError?(error)
             }
         }
-        listener.start(queue: queue)
         self.listener = listener
+        listener.start(queue: queue)
     }
 
     func stop() {
@@ -185,8 +198,9 @@ final class ScrcpyVideoStream {
             connection.cancel()
             return
         }
-        connection.stateUpdateHandler = { [weak self] state in
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let self, !self.isStopped else { return }
+            guard let connection, !(self.audioDisabled && connection === self.audioConnection) else { return }
             switch state {
             case .ready:
                 Logger.log("ScrcpyVideoStream connection ready")
@@ -292,10 +306,6 @@ final class ScrcpyVideoStream {
     private func readMore(on connection: NWConnection, handler: @escaping (Data) -> Void) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
             guard let self, !self.isStopped else { return }
-            if let error {
-                self.onError?(error)
-                return
-            }
             if let data, !data.isEmpty {
                 let now = Date()
                 if self.stallTimer != nil {
@@ -303,6 +313,19 @@ final class ScrcpyVideoStream {
                 }
                 self.lastDataAt = now
                 handler(data)
+            }
+            guard !self.isStopped else { return }
+            // The last bytes may be the server's audio-disable marker. Closing
+            // that socket must leave the video and control sockets running.
+            if self.audioDisabled, connection === self.audioConnection, error != nil || isComplete {
+#if DEBUG
+                self.onDisabledAudioClosedForTesting?()
+#endif
+                return
+            }
+            if let error {
+                self.onError?(error)
+                return
             }
             if isComplete {
                 self.failStream(Self.streamEndedMessage)

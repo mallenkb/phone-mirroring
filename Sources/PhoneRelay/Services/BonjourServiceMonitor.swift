@@ -30,6 +30,21 @@ final class BonjourServiceMonitor: @unchecked Sendable {
 
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "phonerelay.bonjour-monitor", qos: .utility)
+    private let launchBrowser: (String, NWBrowser, DispatchQueue) -> Void
+    private let enqueueRestart: (DispatchQueue, @escaping @Sendable () -> Void) -> Void
+
+    init(
+        launchBrowser: @escaping (String, NWBrowser, DispatchQueue) -> Void = { _, browser, queue in
+            browser.start(queue: queue)
+        },
+        enqueueRestart: @escaping (DispatchQueue, @escaping @Sendable () -> Void) -> Void = { queue, restart in
+            queue.asyncAfter(deadline: .now() + BonjourServiceMonitor.policyDeniedRestartInterval, execute: restart)
+        }
+    ) {
+        self.launchBrowser = launchBrowser
+        self.enqueueRestart = enqueueRestart
+    }
+
     private var browsers: [String: NWBrowser] = [:]
     private var started = false
     /// Types whose browser is waiting on a Local Network policy denial.
@@ -121,8 +136,9 @@ final class BonjourServiceMonitor: @unchecked Sendable {
 
     private func startBrowser(type: String) {
         let browser = NWBrowser(for: .bonjour(type: type, domain: nil), using: .tcp)
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
-            self?.apply(results: results, forType: type)
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
+            guard let browser else { return }
+            self?.apply(results: results, forType: type, browser: browser)
         }
         browser.stateUpdateHandler = { [weak self, weak browser] state in
             guard let self else { return }
@@ -140,6 +156,7 @@ final class BonjourServiceMonitor: @unchecked Sendable {
                 self.policyDeniedTypes.remove(type)
                 self.lock.unlock()
                 ADBController.notifyDiscoveryObservers()
+                self.scheduleRestart(type: type)
                 Logger.log("Bonjour monitor browser failed type=\(type) error=\(error)")
             case .ready:
                 let recovered = self.policyDeniedTypes.remove(type) != nil
@@ -180,7 +197,7 @@ final class BonjourServiceMonitor: @unchecked Sendable {
         lock.lock()
         browsers[type] = browser
         lock.unlock()
-        browser.start(queue: queue)
+        launchBrowser(type, browser, queue)
     }
 
     private func scheduleRestart(type: String) {
@@ -191,25 +208,34 @@ final class BonjourServiceMonitor: @unchecked Sendable {
         }
         restartScheduledTypes.insert(type)
         lock.unlock()
-        queue.asyncAfter(deadline: .now() + Self.policyDeniedRestartInterval) { [weak self] in
+        enqueueRestart(queue) { [weak self] in
             guard let self else { return }
             self.lock.lock()
             self.restartScheduledTypes.remove(type)
-            let stillDenied = self.policyDeniedTypes.contains(type)
-            let old = stillDenied ? self.browsers.removeValue(forKey: type) : nil
+            let needsRestart = self.policyDeniedTypes.contains(type) || self.failedTypes.contains(type)
+            let old = needsRestart ? self.browsers.removeValue(forKey: type) : nil
+            if needsRestart { self.servicesByType.removeValue(forKey: type) }
             self.lock.unlock()
-            guard stillDenied else { return }
+            guard needsRestart else { return }
             old?.cancel()
             self.startBrowser(type: type)
         }
     }
 
-    private func apply(results: Set<NWBrowser.Result>, forType type: String) {
+    private func apply(results: Set<NWBrowser.Result>, forType type: String, browser: NWBrowser) {
         let names = Set(results.compactMap { result -> String? in
             guard case let .service(name, _, _, _) = result.endpoint else { return nil }
             return name
         })
+        apply(names: names, forType: type, browser: browser)
+    }
+
+    func apply(names: Set<String>, forType type: String, browser: NWBrowser) {
         lock.lock()
+        guard browsers[type] === browser else {
+            lock.unlock()
+            return
+        }
         let changed = servicesByType[type] != names
         servicesByType[type] = names
         lock.unlock()

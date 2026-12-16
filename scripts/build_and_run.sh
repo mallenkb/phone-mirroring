@@ -7,8 +7,8 @@ PRODUCT_NAME="PhoneRelay"
 # Network and Notification authorization are keyed to the app identity, so the
 # old placeholder id caused duplicate privacy entries and blocked Wi-Fi handoff.
 BUNDLE_ID="${BUNDLE_ID:-com.mallenkb.PhoneRelay}"
-APP_VERSION="${APP_VERSION:-1.0.46}"
-BUILD_NUMBER="${BUILD_NUMBER:-46}"
+APP_VERSION="${APP_VERSION:-1.0.47}"
+BUILD_NUMBER="${BUILD_NUMBER:-47}"
 SPARKLE_FEED_URL="${SPARKLE_FEED_URL:-https://phonerelay.mallenkb.com/appcast.xml}"
 SPARKLE_PUBLIC_ED_KEY="${SPARKLE_PUBLIC_ED_KEY:-BRG3UL9d/8qtx7RJdobbGi1q87hpbEflfn1izHj/qgc=}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -141,6 +141,10 @@ stop_debugger_parent_if_needed() {
   fi
 }
 
+# Validate the certificate before stopping the app or replacing a working copy.
+source "$ROOT_DIR/scripts/signing_identity.sh"
+select_signing_identity
+
 # Kill old instances only for an intentional launch. A build-only automation
 # must not close the app the user already has open.
 if "$LAUNCH"; then
@@ -167,6 +171,12 @@ fi
 cd "$ROOT_DIR"
 scripts/verify_tracked_artifacts.sh
 swift build --product "$BUILD_PRODUCT"
+for dependency in ".build/debug/$BUILD_PRODUCT" "$RESOURCE_BUNDLE" "$SPARKLE_FRAMEWORK/Sparkle"; do
+  if [[ ! -e "$dependency" ]]; then
+    echo "error: missing required build output: $dependency" >&2
+    exit 1
+  fi
+done
 
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$RESOURCES_DIR" "$FRAMEWORKS_DIR" "$BIN_DIR" "$LICENSES_DIR"
@@ -190,15 +200,8 @@ if [[ -d "$APP_ASSETS" ]]; then
   rm -rf "$ASSET_BUILD_DIR"
 fi
 
-if [[ -d "$RESOURCE_BUNDLE" ]]; then
-  cp -R "$RESOURCE_BUNDLE" "$RESOURCES_DIR/PhoneRelay_PhoneRelay.bundle"
-fi
-
-if [[ -d "$SPARKLE_FRAMEWORK" ]]; then
-  cp -R "$SPARKLE_FRAMEWORK" "$FRAMEWORKS_DIR/Sparkle.framework"
-else
-  echo "warning: Sparkle.framework was not found at $SPARKLE_FRAMEWORK; in-app updates will not run in this bundle" >&2
-fi
+cp -R "$RESOURCE_BUNDLE" "$RESOURCES_DIR/PhoneRelay_PhoneRelay.bundle"
+cp -R "$SPARKLE_FRAMEWORK" "$FRAMEWORKS_DIR/Sparkle.framework"
 
 if [[ -f "$ROOT_DIR/THIRD_PARTY_NOTICES.md" ]]; then
   cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$RESOURCES_DIR/THIRD_PARTY_NOTICES.md"
@@ -263,26 +266,6 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Prefer a real Apple Development identity when one is in the keychain: TCC
-# grants (Local Network, Notifications) are keyed to the signing identity, and
-# ad-hoc signatures change every build, which silently revokes them.
-find_signing_identity_hash() {
-  local name_fragment="$1"
-  security find-identity -v -p codesigning 2>/dev/null \
-    | awk -v fragment="$name_fragment" 'index($0, fragment) { print $2; exit }' || true
-}
-
-if [[ -z "${SIGNING_IDENTITY:-}" ]]; then
-  # Use the certificate hash, not its display name. Xcode can keep multiple
-  # valid development certificates with the same name, which makes codesign's
-  # name lookup ambiguous.
-  SIGNING_IDENTITY="$(find_signing_identity_hash "Apple Development: Marlon Alenya")"
-  if [[ -z "$SIGNING_IDENTITY" ]]; then
-    SIGNING_IDENTITY="$(find_signing_identity_hash "Apple Development:")"
-  fi
-  SIGNING_IDENTITY="${SIGNING_IDENTITY:--}"
-fi
-
 sign_if_macho() {
   local path="$1"
   if [[ -f "$path" ]] && file "$path" | grep -q "Mach-O"; then
@@ -290,13 +273,7 @@ sign_if_macho() {
   fi
 }
 
-ensure_framework_rpath() {
-  local executable="$1"
-  local rpath="@executable_path/../Frameworks"
-  if ! otool -l "$executable" | grep -Fq "path $rpath "; then
-    install_name_tool -add_rpath "$rpath" "$executable"
-  fi
-}
+source "$ROOT_DIR/scripts/framework_paths.sh"
 
 # SwiftPM signs build products ad-hoc. Remove that disposable signature before
 # install_name_tool changes the load commands, then sign the final bundle once.

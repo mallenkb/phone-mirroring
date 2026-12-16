@@ -77,17 +77,17 @@ final class DiscoveryService {
         let prepare = self.prepare
         periodicTask = Task { @MainActor [weak self] in
             await prepare()
-            guard let self,
-                  !Task.isCancelled,
-                  self.generation == currentGeneration else { return }
-            self.isPrepared = true
-            self.requestPoll()
+            // Keep the owner weak across the repeating sleep so dropping the
+            // service can cancel the poller and unregister its observer.
+            guard !Task.isCancelled, self?.generation == currentGeneration else { return }
+            self?.isPrepared = true
+            self?.requestPoll()
 
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: Self.pollIntervalNanoseconds)
                 guard !Task.isCancelled,
-                      self.generation == currentGeneration else { return }
-                self.requestPoll()
+                      self?.generation == currentGeneration else { return }
+                self?.requestPoll()
             }
         }
     }

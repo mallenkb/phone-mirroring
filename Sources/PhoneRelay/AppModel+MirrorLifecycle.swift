@@ -224,8 +224,11 @@ extension AppModel {
         mirrorStartGeneration += 1
         mirrorLaunchTask?.cancel()
         mirrorLaunchTask = nil
-        connectionCoordinator.usbConnectTask?.cancel()
-        connectionCoordinator.usbConnectTask = nil
+        if let usbConnectTask = connectionCoordinator.usbConnectTask {
+            usbConnectTask.cancel()
+            connectionCoordinator.usbConnectTask = nil
+            isPairing = false
+        }
         connectionCoordinator.usbWiFiAddressPrefillTask?.cancel()
         connectionCoordinator.usbWiFiAddressPrefillTask = nil
         connectionCoordinator.cancelUSBWiFiHandoff()
@@ -241,6 +244,8 @@ extension AppModel {
             connectionCoordinator.reconnectTask?.cancel()
             connectionCoordinator.reconnectTask = nil
             isPairing = false
+            isManualWirelessPairing = false
+            isManualADBTargetConnecting = false
             reconnectAttemptCount = 0
         }
         mirrorSession?.onSessionEnded = nil
@@ -333,10 +338,12 @@ extension AppModel {
             hostWindow: connectionWindow
         )
         session.onSessionEnded = { [weak self, weak session] finalMirrorFrame in
-            guard let self else { return }
-            if self.mirrorSession === session {
-                self.mirrorSession = nil
-            }
+            guard let self, let session, self.mirrorSession === session else { return }
+            // The listener can fail while start() is still awaiting the host.
+            // Once the session is detached its launch task skips its own cleanup.
+            self.mirrorLaunchTask?.cancel()
+            self.mirrorLaunchTask = nil
+            self.mirrorSession = nil
             self.isMirroring = false
             if self.isRecording {
                 self.isRecording = false

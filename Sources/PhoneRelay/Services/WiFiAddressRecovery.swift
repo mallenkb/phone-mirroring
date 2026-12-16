@@ -317,17 +317,17 @@ enum WiFiAddressRecovery {
         let broadcast = network | ~maskValue
         guard broadcast > network else { return [] }
 
-        var prefixes: [String] = []
-        var current = network
-        while current <= broadcast {
-            if let prefix = subnetPrefix(forIPv4: IPv4Address(current).string), !prefixes.contains(prefix) {
-                prefixes.append(prefix)
-            }
-            let next = (current & 0xffff_ff00) + 0x100
-            if next <= current { break }
-            current = next
+        // Apply the interface limit before allocating prefixes. A wide mask
+        // could otherwise enumerate millions of entries. Count /24s instead
+        // of stepping past the last UInt32 address.
+        let first = network >> 8
+        let last = broadcast >> 8
+        guard last - first < UInt32(maxPrefixesPerInterface) else {
+            return subnetPrefix(forIPv4: ip).map { [$0] } ?? []
         }
-        return prefixes
+        return (first...last).compactMap {
+            subnetPrefix(forIPv4: IPv4Address($0 << 8).string)
+        }
     }
 
     /// Strips an optional `:port` from an IPv4 address. Returns nil if the host
@@ -461,16 +461,10 @@ enum WiFiAddressRecovery {
                 )
             } ?? -1
 
-            var prefixes: [String]
+            let prefixes: [String]
             if maskResult == 0 {
                 prefixes = subnetPrefixes(forIPv4: hostAddress, netmask: String(cString: maskHost))
             } else {
-                prefixes = subnetPrefix(forIPv4: hostAddress).map { [$0] } ?? []
-            }
-            // A netmask wider than the mesh-LAN case can't be swept in useful
-            // time — keep just the interface's own /24, where DHCP is most
-            // likely to have kept the phone anyway.
-            if prefixes.count > maxPrefixesPerInterface {
                 prefixes = subnetPrefix(forIPv4: hostAddress).map { [$0] } ?? []
             }
             for prefix in prefixes where !subnets.contains(prefix) {
@@ -562,7 +556,9 @@ enum WiFiAddressRecovery {
                 let model = runADB(["-s", address, "shell", "getprop", "ro.product.model"], 3)
                 let serialMatches = wantedSerial.map { $0 == serial } ?? false
                 let nameMatches = wantedName.map { PairedPhoneStore.normalizedDeviceName(model) == $0 } ?? false
-                if serialMatches || nameMatches {
+                // Two phones can share a model name. Never let that name
+                // override a known hardware serial.
+                if serialMatches || (wantedSerial == nil && nameMatches) {
                     return true
                 }
                 _ = runADB(["disconnect", address], 2)

@@ -25,12 +25,19 @@ STAGED_APP_BASENAME="${DMG_APP_NAME:-Phone Relay.app}"
 APP_VERSION="${APP_VERSION:-$(defaults read "$APP_IN/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)}"
 OUT="${OUT:-$ROOT/dist/PhoneRelay${APP_VERSION:+-$APP_VERSION}.dmg}"
 
-STAGE="$(mktemp -d)"
-RW_DMG="$(mktemp -u).dmg"
-MOUNT="/Volumes/$VOL_NAME"
+WORK="$(mktemp -d)"
+STAGE="$WORK/stage"
+RW_DMG="$WORK/installer.dmg"
+MOUNT="$WORK/mount"
+mounted=false
 cleanup() {
-  hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
-  rm -rf "$STAGE" "$RW_DMG"
+  if "$mounted" && ! hdiutil detach "$MOUNT" >/dev/null 2>&1; then
+    echo "warning: installer image remains mounted at $MOUNT" >&2
+    return
+  fi
+  rm -rf "$STAGE"
+  rm -f "$RW_DMG" "$WORK/compressed.dmg"
+  rmdir "$MOUNT" "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -45,13 +52,15 @@ sips -s dpiWidth 144 -s dpiHeight 144 "$STAGE/.background/background.png" >/dev/
 
 echo "Creating writable image ..."
 hdiutil create -srcfolder "$STAGE" -volname "$VOL_NAME" -fs HFS+ -format UDRW -ov "$RW_DMG" >/dev/null
-hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
+mkdir "$MOUNT"
 hdiutil attach "$RW_DMG" -nobrowse -mountpoint "$MOUNT" >/dev/null
+mounted=true
 
 echo "Laying out window ..."
 osascript <<OSA || echo "warning: Finder layout step failed (Automation permission?). The .dmg is still built but icons may be unpositioned."
+set stagedBackground to POSIX file "$MOUNT/.background/background.png" as alias
 tell application "Finder"
-  tell disk "$VOL_NAME"
+  tell disk of stagedBackground
     open
     set current view of container window to icon view
     set toolbar visible of container window to false
@@ -73,8 +82,10 @@ OSA
 
 sync
 hdiutil detach "$MOUNT" >/dev/null
+mounted=false
 echo "Compressing -> $OUT"
-rm -f "$OUT"
-hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$OUT" >/dev/null
+hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$WORK/compressed.dmg" >/dev/null
+mkdir -p "$(dirname "$OUT")"
+mv -f "$WORK/compressed.dmg" "$OUT"
 
 echo "Wrote $OUT"

@@ -248,6 +248,9 @@ final class ConnectionCoordinator {
         wirelessStartTask?.cancel()
         reconnectTask?.cancel()
         disconnectRecoveryTask?.cancel()
+        usbTransportHealTask?.cancel()
+        helperSetupTask?.cancel()
+        fixConnectionStatusClearTask?.cancel()
         adbDaemonRecoveryTask?.cancel()
         automaticReconnectTask?.cancel()
         automaticReconnectWakeContinuation?.resume()
@@ -323,6 +326,10 @@ final class ConnectionCoordinator {
     /// recording, and presentation tasks intentionally remain separate
     /// lifecycles and are cancelled by their owning AppModel subsystems.
     func cancelAll() {
+        // The repair and helper tasks release their own handles in defer.
+        usbTransportHealTask?.cancel()
+        helperSetupTask?.cancel()
+        cancel(&fixConnectionStatusClearTask)
         cancel(&deviceWatcherTask)
         cancel(&qrPairingTask)
         cancel(&usbConnectTask)

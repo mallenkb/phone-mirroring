@@ -85,7 +85,7 @@ extension AppModel {
         text: String? = nil
     ) {
         let package = package.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !package.isEmpty else { return }
+        guard NotificationForwarder.isValidSourcePackage(package) else { return }
 
         let serial = (notificationSerial?.isEmpty == false ? notificationSerial : nil)
             ?? selectedDevice.adbSerial

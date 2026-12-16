@@ -7,6 +7,7 @@ import Network
 extension AppModel {
     func cancelWirelessReconnectWork() {
         connectionCoordinator.cancelWirelessReconnectWork()
+        isManualWirelessPairing = false
         isManualADBTargetConnecting = false
         isRecoveringConnection = false
         isAwaitingReconnect = false
@@ -1474,8 +1475,13 @@ extension AppModel {
     }
 
     func mirrorAuthorizedDevicePreferringWireless(_ device: AuthorizedADBDevice) async {
-        guard !isMirroring, !isPairing else { return }
-        guard !isAutoMirrorHeldForOnboarding else { return }
+        let generation = mirrorStartGeneration
+        func canAutoLaunch() -> Bool {
+            !Task.isCancelled && mirrorStartGeneration == generation
+                && !isMirroring && mirrorLaunchTask == nil && !isPairing
+                && !isAutoMirrorHeldForOnboarding && !isAutoReconnectSuppressedForManualDisconnect
+        }
+        guard canAutoLaunch() else { return }
         if !device.isUSB,
            Self.isLegacyWirelessAddress(device.serial),
            !legacyWirelessCompatibilityEnabled {
@@ -1493,7 +1499,9 @@ extension AppModel {
             // Pinned to Wi-Fi ("move to Wi-Fi and stay"): don't fall back to the
             // still-connected cable while we're pursuing the Wi-Fi route.
             guard !isUSBSuppressedByWirelessPin(device.serial) else { return }
-            guard let readyUSBDevice = await readyUSBDeviceForMirroring(device) else {
+            let readyDevice = await readyUSBDeviceForMirroring(device)
+            guard canAutoLaunch(), !isUSBSuppressedByWirelessPin(device.serial) else { return }
+            guard let readyUSBDevice = readyDevice else {
                 Logger.log("Skipping USB auto-connect for \(device.serial): USB transport is not ready.")
                 noteConnectionStall(
                     .usbNotReady,
@@ -1545,14 +1553,18 @@ extension AppModel {
             let recoveryAddress = usbWiFiHandoffCandidate.flatMap { candidate in
                 candidate.usbSerial == readyUSBDevice.serial ? candidate.address : nil
             }
-            connectionCoordinator.finishUSBWiFiHandoff(handoffGeneration)
+            defer { connectionCoordinator.finishUSBWiFiHandoff(handoffGeneration) }
             isAutoConnecting = false
-            if prepared { return }
+            guard !prepared, canAutoLaunch() else { return }
 
-            guard let restoredUSBDevice = await restoreUSBTransportAfterFailedHandoff(
+            let restored = await restoreUSBTransportAfterFailedHandoff(
                 readyUSBDevice,
-                wirelessAddress: recoveryAddress
-            ) else {
+                wirelessAddress: recoveryAddress,
+                handoffGeneration: handoffGeneration
+            )
+            guard connectionCoordinator.isCurrentUSBWiFiHandoff(handoffGeneration),
+                  canAutoLaunch() else { return }
+            guard let restoredUSBDevice = restored else {
                 Logger.log("Wi-Fi handoff failed and USB transport \(readyUSBDevice.serial) could not be restored.")
                 noteConnectionStall(
                     .usbNotReady,
@@ -1576,9 +1588,7 @@ extension AppModel {
             serial: device.serial,
             timeout: Self.wirelessHandoffShellTimeout
         ),
-              !Task.isCancelled,
-              !isMirroring,
-              !isPairing,
+              canAutoLaunch(),
               latestAuthorizedADBDevices.contains(where: {
                 !$0.isUSB && $0.serial == device.serial
               }) else {
@@ -1605,12 +1615,18 @@ extension AppModel {
     /// be substituted for another merely because it appeared first in a scan.
     func restoreUSBTransportAfterFailedHandoff(
         _ usbDevice: AuthorizedADBDevice,
-        wirelessAddress: String?
+        wirelessAddress: String?,
+        handoffGeneration: Int
     ) async -> AuthorizedADBDevice? {
+        func ownsRecovery() -> Bool {
+            !Task.isCancelled && connectionCoordinator.isCurrentUSBWiFiHandoff(handoffGeneration)
+                && !isMirroring && mirrorSession == nil && mirrorLaunchTask == nil
+        }
+        guard ownsRecovery() else { return nil }
         if let ready = await readyUSBDeviceForMirroring(usbDevice) {
             return ready
         }
-        guard let wirelessAddress else { return nil }
+        guard ownsRecovery(), let wirelessAddress else { return nil }
 
         let adb = self.adb
         let readiness = await Self.connectToRememberedWirelessReadiness(
@@ -1626,7 +1642,12 @@ extension AppModel {
             connectTimeout: 2,
             shellTimeout: 1.5
         )
-        guard let connectedAddress = readiness.connectedAddress else { return nil }
+        // A shell-ready endpoint can belong to a different paired phone after
+        // DHCP reassignment. Only restart adbd on the original USB device.
+        guard ownsRecovery(), let connectedAddress = await Self.verifiedUSBRecoveryAddress(
+            readiness.connectedAddress, expectedSerial: usbDevice.serial, adb: adb
+        ),
+              ownsRecovery() else { return nil }
         Logger.log("Restoring USB transport for \(usbDevice.serial) through \(connectedAddress)")
         await Task.detached(priority: .userInitiated) {
             _ = adb.run(["-s", connectedAddress, "usb"], timeout: 3)
@@ -1637,6 +1658,15 @@ extension AppModel {
             attempts: 4,
             delayNanoseconds: 500_000_000
         )
+    }
+
+    nonisolated static func verifiedUSBRecoveryAddress(
+        _ address: String?, expectedSerial: String, adb: ADBController
+    ) async -> String? {
+        guard let address, !expectedSerial.isEmpty,
+              await connectedHardwareSerial(adb: adb, transportSerial: address) == expectedSerial
+        else { return nil }
+        return address
     }
 
     func autoConnectToAvailableRememberedDevice(
@@ -1901,6 +1931,7 @@ extension AppModel {
             // no devices. Warm it once (shared single-flight with connection
             // workflows) before the loop instead of burning polls on a race.
             await adb.primeServerIfNeeded()
+            guard !Task.isCancelled else { return }
             // A phone already on the cable at launch never produces an attach
             // event, so check its USB transport once.
             self?.scheduleUSBTransportHealthCheck(reason: "launch")
@@ -1908,7 +1939,7 @@ extension AppModel {
                 let output = await Task.detached {
                     adb.run(["devices", "-l"], timeout: Self.adbDeviceListTimeout)
                 }.value
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 let authorized = Self.devicesAvailableForCurrentPath(
                     Self.authorizedADBDevices(in: output),
                     isPathLossConfirmed: self.isNetworkPathLossConfirmed
@@ -3765,7 +3796,9 @@ extension AppModel {
                 return
             }
 
-            guard let readyUSBDevice = await self.readyUSBDeviceForMirroring(usbDevice) else {
+            let readyDevice = await self.readyUSBDeviceForMirroring(usbDevice)
+            guard !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
+            guard let readyUSBDevice = readyDevice else {
                 self.reportError(
                     "USB phone not ready",
                     "Phone Relay found the USB device, but adb could not talk to it yet. Keep the phone unlocked, replug the cable, and approve USB debugging on the phone."
@@ -3776,6 +3809,7 @@ extension AppModel {
             }
 
             let wifiAddress = await self.prefillWirelessIPFromUSBDevice(readyUSBDevice)
+            guard !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
             self.beginManualUSBConnection(serial: readyUSBDevice.serial)
             self.connectionCoordinator.usbConnectTask = nil
             self.startMirroringOverUSB(
@@ -4005,11 +4039,13 @@ extension AppModel {
     }
 
     func prefillWirelessIPFromUSBDevice(_ usbDevice: AuthorizedADBDevice) async -> String? {
+        let generation = mirrorStartGeneration
         let adb = self.adb
         let routeOutput = await Task.detached {
             adb.run(["-s", usbDevice.serial, "shell", "ip", "route"], timeout: Self.wirelessHandoffRouteQueryTimeout)
         }.value
-        guard let wifiIP = Self.wifiIPAddress(in: routeOutput) else { return nil }
+        guard !Task.isCancelled, mirrorStartGeneration == generation,
+              let wifiIP = Self.wifiIPAddress(in: routeOutput) else { return nil }
         manualADBTarget = wifiIP
         return "\(wifiIP):\(Self.legacyADBWirelessPort)"
     }
@@ -4023,6 +4059,7 @@ extension AppModel {
             return ready
         }
 
+        guard !Task.isCancelled else { return nil }
         Logger.log("USB device \(usbDevice.serial) appeared in adb devices but was not shell-ready; reconnecting only that transport before USB launch.")
         await Task.detached(priority: .userInitiated) {
             _ = adb.run(["-s", usbDevice.serial, "reconnect"], timeout: 3)
@@ -4048,13 +4085,14 @@ extension AppModel {
         var candidate = expectedDevice
         for attempt in 0..<max(1, attempts) {
             guard !Task.isCancelled else { return nil }
-            if await Self.isADBDeviceShellReady(adb: adb, serial: candidate.serial) {
-                return candidate
-            }
+            let ready = await Self.isADBDeviceShellReady(adb: adb, serial: candidate.serial)
+            guard !Task.isCancelled else { return nil }
+            if ready { return candidate }
 
             let output = await Task.detached {
                 adb.run(["devices", "-l"], timeout: Self.adbDeviceListTimeout)
             }.value
+            guard !Task.isCancelled else { return nil }
             let devices = Self.authorizedADBDevices(in: output)
             recordADBHealth(output, authorizedDevices: devices)
             guard let exactDevice = devices.first(where: {
@@ -4154,8 +4192,8 @@ extension AppModel {
         }
 
         resumeDiscoveryAfterManualConnect()
-        connectionCoordinator.reconnectTask?.cancel()
         connectionCoordinator.usbConnectTask?.cancel()
+        connectionCoordinator.usbConnectTask = nil
         connectionCoordinator.cancelUSBWiFiHandoff()
         cancelWirelessReconnectWork()
         stopQRCodePairingSession()
@@ -4166,13 +4204,15 @@ extension AppModel {
         let generation = mirrorStartGeneration
         connectionCoordinator.reconnectTask = Task { [weak self] in
             await adb.ensureServerStarted()
+            guard !Task.isCancelled else { return }
             let pairOutput = await Task.detached {
                 adb.run(["pair", pairAddress, code], timeout: 20)
             }.value
             guard let self, !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
-            Logger.log("Manual Wi-Fi pairing address=\(pairAddress) output=\(pairOutput.trimmingCharacters(in: .whitespacesAndNewlines))")
+            let paired = Self.adbPairSucceeded(pairOutput)
+            Logger.log("Manual Wi-Fi pairing", fields: [.publicValue("succeeded", String(paired))])
 
-            guard Self.adbPairSucceeded(pairOutput) else {
+            guard paired else {
                 self.failManualWirelessPairing(
                     "Pairing failed",
                     "Could not pair with \(pairAddress). Re-open \u{201C}Pair device with pairing code\u{201D} (the code changes each time), make sure the phone is on the same Wi-Fi, and try again."
@@ -4224,13 +4264,15 @@ extension AppModel {
                 pairedPhone = connectablePhone
                 self.manualADBTarget = connectablePhone.address
             } else {
-                switch await Self.promoteToLegacyTCPIP(
+                let promotion = await Self.promoteToLegacyTCPIP(
                     adb: adb,
                     sourceSerial: connectablePhone.address,
                     preflightLocalNetworkAccess: { address in
                         await Self.preflightLocalNetworkAccess(address: address)
                     }
-                ) {
+                )
+                guard !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
+                switch promotion {
                 case .promoted(let legacyAddress):
                     pairedPhone = DiscoveredPhone(
                         id: legacyAddress,
@@ -4292,8 +4334,8 @@ extension AppModel {
         let matchedRecord = pairedRecord(matchingWirelessAddress: address)
 
         resumeDiscoveryAfterManualConnect()
-        connectionCoordinator.reconnectTask?.cancel()
         connectionCoordinator.usbConnectTask?.cancel()
+        connectionCoordinator.usbConnectTask = nil
         connectionCoordinator.cancelUSBWiFiHandoff()
         cancelWirelessReconnectWork()
         stopQRCodePairingSession()
@@ -4599,8 +4641,7 @@ extension AppModel {
                 candidate.usbSerial == device.serial ? candidate.address : nil
             }
             guard self.connectionCoordinator.isCurrentUSBWiFiHandoff(handoffGeneration) else { return }
-            self.connectionCoordinator.finishUSBWiFiHandoff(handoffGeneration)
-            self.connectionCoordinator.usbWiFiHandoffTask = nil
+            defer { self.connectionCoordinator.finishUSBWiFiHandoff(handoffGeneration) }
 
             if armed {
                 Logger.log("Cable arm succeeded for \(serial); Wi-Fi route is ready and remembered")
@@ -4614,7 +4655,8 @@ extension AppModel {
             Logger.log("Cable arm did not produce a ready Wi-Fi route for \(serial); restoring USB")
             _ = await self.restoreUSBTransportAfterFailedHandoff(
                 device,
-                wirelessAddress: recoveryAddress
+                wirelessAddress: recoveryAddress,
+                handoffGeneration: handoffGeneration
             )
         }
     }

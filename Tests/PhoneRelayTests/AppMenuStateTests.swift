@@ -179,7 +179,7 @@ final class AppMenuStateTests: XCTestCase {
 
         let stopBody = try sourceSlice(
             in: source,
-            from: "func stopMirroring(suspendAutoConnect: Bool = true)",
+            from: "func stopMirroring(",
             to: "func recoverMissingMirrorTransport()"
         )
         let sessionEndedBody = try sourceSlice(

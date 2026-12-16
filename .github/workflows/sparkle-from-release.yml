@@ -36,9 +36,11 @@ jobs:
 
       - name: Validate tag
         id: version
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag }}"
+          TAG="$RELEASE_TAG"
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Tag must match vX.Y.Z; got $TAG" >&2
             exit 1

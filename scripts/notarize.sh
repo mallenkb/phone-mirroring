@@ -29,13 +29,15 @@ if [[ ! -d "$APP" ]]; then
   exit 1
 fi
 
-echo "==> Signing nested helpers (adb, scrcpy-server)"
+echo "==> Signing adb and Sparkle"
 # The app is unsandboxed (Wi-Fi adb/handoff needs it; see app-sandbox notes), so
 # helpers must NOT carry sandbox-inherit entitlements — a sandbox-inherit helper
 # is killed at exec (exit 133) when its parent is not sandboxed.
-while IFS= read -r -d '' bin; do
-  codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" "$bin"
-done < <(find "$APP/Contents" -type f \( -name adb -o -name 'scrcpy-server' \) -print0)
+# scrcpy-server is Android data, sealed by the enclosing app signature.
+# The packaging step may have used an ad hoc identity for Sparkle. The host
+# and loaded framework must share the Developer ID team for library validation.
+codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" "$APP/Contents/Resources/bin/adb"
+codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" "$APP/Contents/Frameworks/Sparkle.framework"
 
 echo "==> Signing the main executable + app bundle"
 # Inside-out signing: helpers above, executables, then the bundle. No --deep —
@@ -51,12 +53,13 @@ echo "==> Verifying release entitlements"
 "$ROOT_DIR/scripts/verify_release_artifact.sh" "$APP"
 
 echo "==> Submitting to Apple notary service (this can take a few minutes)"
-ZIP="${APP%.app}.zip"
+NOTARY_DIR="$(mktemp -d)"
+trap 'rm -rf "$NOTARY_DIR"' EXIT
+ZIP="$NOTARY_DIR/PhoneRelay.zip"
 ditto -c -k --keepParent "$APP" "$ZIP"
 xcrun notarytool submit "$ZIP" \
   --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD" --wait
 
 echo "==> Stapling the notarization ticket"
 xcrun stapler staple "$APP"
-rm -f "$ZIP"
 echo "Done. $APP is signed, notarized, and ready to distribute."

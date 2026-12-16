@@ -77,6 +77,7 @@ final class FileBrowserModel: ObservableObject {
     /// Phone name and how it's connected ("Wi-Fi", "USB"), for the sidebar.
     private let deviceSummaryProvider: () -> (name: String, connection: String?)?
     private var loadGeneration = 0
+    private var placeRequest = 0
     /// Folders already loaded in this window, shown at once on Back,
     /// Forward and revisits while a fresh load runs behind them.
     private var listingCache = FolderListingCache()
@@ -163,11 +164,18 @@ final class FileBrowserModel: ObservableObject {
             return
         }
         let candidates = place.paths
+        placeRequest += 1
+        let request = placeRequest
+        let generation = loadGeneration
         Task.detached(priority: .userInitiated) { [weak self] in
             let found = candidates.first { candidate in
                 PhoneFileBrowserService.statPath(serial: serial, path: candidate)?.isNavigable == true
             } ?? candidates[0]
-            await MainActor.run { [weak self] in self?.navigate(to: found) }
+            await MainActor.run { [weak self] in
+                guard let self, self.placeRequest == request,
+                      self.loadGeneration == generation, self.serialProvider() == serial else { return }
+                self.navigate(to: found)
+            }
         }
     }
 
@@ -485,10 +493,10 @@ final class FileBrowserModel: ObservableObject {
             }.value
             guard let self else { return }
             self.finishActivity()
+            self.refresh()
             if let failure {
                 self.errorMessage = "Couldn't copy to the phone: \(failure)"
             }
-            self.refresh()
         }
     }
 
@@ -543,6 +551,10 @@ final class FileBrowserModel: ObservableObject {
     /// In-window drop of a row onto a folder row: move, or copy with option.
     func relocate(_ transfer: PhoneEntryTransfer, into folder: PhoneFileEntry, copy: Bool) {
         guard let serial = serialOrExplain, !isBusy else { return }
+        guard transfer.serial == serial else {
+            errorMessage = "The connected phone changed. Drag the item again."
+            return
+        }
         let destination = PhoneFileBrowserService.joined(path, folder.name)
         guard destination != (transfer.remotePath as NSString).deletingLastPathComponent
             || copy
@@ -565,10 +577,10 @@ final class FileBrowserModel: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.finishActivity()
+                self.refresh()
                 if !outcome.succeeded {
                     self.errorMessage = "Couldn't \(copy ? "copy" : "move") \(name): \(outcome.message)"
                 }
-                self.refresh()
             }
         }
     }
@@ -621,10 +633,10 @@ final class FileBrowserModel: ObservableObject {
             }
             guard let self else { return }
             self.finishActivity()
+            self.refresh()
             if let failure {
                 self.errorMessage = failure
             }
-            self.refresh()
         }
     }
 
@@ -642,10 +654,10 @@ final class FileBrowserModel: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.finishActivity()
+                self.refresh()
                 if !outcome.succeeded {
                     self.errorMessage = "Couldn't rename \(entry.name): \(outcome.message)"
                 }
-                self.refresh()
             }
         }
     }
@@ -662,10 +674,10 @@ final class FileBrowserModel: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.finishActivity()
+                self.refresh()
                 if !outcome.succeeded {
                     self.errorMessage = "Couldn't create the folder: \(outcome.message)"
                 }
-                self.refresh()
             }
         }
     }

@@ -394,6 +394,11 @@ final class ReleaseReadinessTests: XCTestCase {
         )
 
         XCTAssertTrue(releaseWorkflow.contains("scripts/make_sparkle_update.sh dist/PhoneRelay.app"))
+        XCTAssertTrue(releaseWorkflow.contains("contents: read"))
+        XCTAssertFalse(releaseWorkflow.contains("contents: write"))
+        XCTAssertFalse(releaseWorkflow.contains("gh release upload"))
+        XCTAssertFalse(releaseWorkflow.contains("gh release create"))
+        XCTAssertFalse(releaseWorkflow.contains("gh workflow run"))
         XCTAssertTrue(releaseWorkflow.contains("SPARKLE_PRIVATE_KEY"))
         XCTAssertTrue(releaseWorkflow.contains("dist/sparkle/${{ steps.version.outputs.zip_name }}"))
         XCTAssertTrue(releaseWorkflow.contains("dist/sparkle/appcast.xml"))

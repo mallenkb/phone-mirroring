@@ -87,10 +87,11 @@ final class ScrcpyControlChannel {
     private var rxBuffer = Data()
 
     /// Invoked (on an internal queue) when the device clipboard changes.
-    var onDeviceClipboard: ((String) -> Void)?
+    private let onDeviceClipboard: ((String) -> Void)?
 
-    init(connection: NWConnection, startConnection: Bool = true) {
+    init(connection: NWConnection, startConnection: Bool = true, onDeviceClipboard: ((String) -> Void)? = nil) {
         self.connection = connection
+        self.onDeviceClipboard = onDeviceClipboard
         if startConnection {
             connection.start(queue: queue)
         }

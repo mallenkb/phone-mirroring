@@ -343,8 +343,15 @@ final class AppModel: ObservableObject {
             if !legacyWirelessCompatibilityEnabled {
                 connectionCoordinator.cancelUSBWiFiHandoff()
                 connectionCoordinator.cancelAutomaticReconnect(clearRetryState: false)
-                connectionCoordinator.reconnectTask?.cancel()
-                connectionCoordinator.reconnectTask = nil
+                if connectionCoordinator.reconnectTask != nil {
+                    connectionCoordinator.reconnectTask?.cancel()
+                    connectionCoordinator.reconnectTask = nil
+                    isPairing = false
+                    isManualWirelessPairing = false
+                    isManualADBTargetConnecting = false
+                    isRecoveringConnection = false
+                    isAwaitingReconnect = false
+                }
                 connectionCoordinator.usbWiFiTakeoverTask?.cancel()
                 connectionCoordinator.usbWiFiTakeoverTask = nil
                 usbWiFiHandoffCandidate = nil
@@ -397,6 +404,8 @@ final class AppModel: ObservableObject {
             storedValue: UserDefaults.standard.object(forKey: AppModel.notificationForwardingDefaultsKey)
         ) {
         didSet {
+            notificationAuthorizationRecheck?.cancel()
+            notificationAuthorizationRecheck = nil
             UserDefaults.standard.set(
                 notificationForwardingEnabled,
                 forKey: Self.notificationForwardingDefaultsKey
@@ -565,6 +574,9 @@ final class AppModel: ObservableObject {
                 mirrorScreenOffAfterThirtySecondsEnabled,
                 forKey: "MirrorBehavior.screenOffAfterThirtySecondsEnabled"
             )
+            if oldValue != mirrorScreenOffAfterThirtySecondsEnabled {
+                mirrorSession?.scheduleAutomaticScreenOffIfNeeded()
+            }
         }
     }
 
@@ -949,6 +961,7 @@ final class AppModel: ObservableObject {
     let backgroundServicesEnabled: Bool
     var isShuttingDown = false
     private var isRequestingNotificationAuthorization = false
+    private(set) var notificationAuthorizationRecheck: Task<Void, Never>?
     let connectionCoordinator = ConnectionCoordinator()
     var explicitDeviceSetupRequired = false
     var hasShownLocalNetworkPermissionHint = false
@@ -966,10 +979,13 @@ final class AppModel: ObservableObject {
     var isNetworkPathLossConfirmed = false
     // Not private: used from AppModel+Capture.swift (pure-move split).
     var screenRecordingMonitorTask: Task<Void, Never>?
+    var isFinalizingRecording = false
     var screenRecordingRemotePaths: [String] = []
     /// Per-session token in the on-phone segment filenames, so starting a new
     /// recording can never `rm -f` a previous session's not-yet-pulled file.
     var screenRecordingSessionToken = ""
+    /// The selected phone can change before stop or during a segment launch.
+    var screenRecordingSerial: String?
     /// Tracks Android touch indicators that were enabled only for recording.
     var screenRecordingTouchIndicatorSerial: String?
     var screenRecordingTouchIndicatorsEnabled = false
@@ -1371,12 +1387,13 @@ final class AppModel: ObservableObject {
     }
 
     private func requestNotificationAuthorizationAndStartForwarding() {
-        guard !isRequestingNotificationAuthorization else { return }
+        guard !isShuttingDown, !isRequestingNotificationAuthorization else { return }
         isRequestingNotificationAuthorization = true
         notificationAuthorizationRequester { [weak self] granted, error in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isRequestingNotificationAuthorization = false
+                guard !self.isShuttingDown else { return }
 
                 if let error {
                     Logger.log("Notification authorization error: \(error.localizedDescription)")
@@ -1388,10 +1405,10 @@ final class AppModel: ObservableObject {
                     self.notificationPermissionGrantedForOnboarding = false
                     if self.notificationForwardingEnabled {
                         self.notificationForwardingEnabled = false
+                        self.scheduleNotificationAuthorizationRecheck()
                     } else {
                         self.notificationForwarder.stop()
                     }
-                    self.scheduleNotificationAuthorizationRecheck()
                     return
                 }
                 self.notificationForwardingPermissionDenied = false
@@ -1412,11 +1429,13 @@ final class AppModel: ObservableObject {
     /// forwarding so the user doesn't have to dig the toggle out of Settings
     /// after every rebuild.
     private func scheduleNotificationAuthorizationRecheck() {
-        Task { @MainActor [weak self] in
+        notificationAuthorizationRecheck = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 20_000_000_000)
-            guard let self, !self.notificationForwardingEnabled else { return }
+            guard !Task.isCancelled, let self, !self.isShuttingDown,
+                  !self.notificationForwardingEnabled else { return }
             let status = await Self.currentNotificationAuthorizationStatus()
-            guard status == .authorized else { return }
+            guard !Task.isCancelled, !self.isShuttingDown,
+                  !self.notificationForwardingEnabled, status == .authorized else { return }
             Logger.log("Notification authorization recovered; re-enabling forwarding.")
             self.notificationForwardingPermissionDenied = false
             self.notificationForwardingEnabled = true
@@ -1514,6 +1533,7 @@ final class AppModel: ObservableObject {
     }
 
     deinit {
+        notificationAuthorizationRecheck?.cancel()
         networkPathLossConfirmationTask?.cancel()
         screenRecordingMonitorTask?.cancel()
     }
@@ -1521,6 +1541,7 @@ final class AppModel: ObservableObject {
     func shutdown() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        notificationAuthorizationRecheck?.cancel()
         restorePresentationModeIfNeeded(async: false)
         restoreRecordingTouchIndicatorsIfNeeded(async: false)
         stopMirroring(suspendAutoConnect: false, reason: "app quitting")
@@ -1704,7 +1725,9 @@ final class AppModel: ObservableObject {
                 return
             }
 
-            guard let readyUSBDevice = await self.readyUSBDeviceForMirroring(usbDevice) else {
+            let readyDevice = await self.readyUSBDeviceForMirroring(usbDevice)
+            guard !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
+            guard let readyUSBDevice = readyDevice else {
                 self.transportIntent = .automatic
                 self.isPairing = false
                 self.connectionCoordinator.usbConnectTask = nil
@@ -1714,6 +1737,7 @@ final class AppModel: ObservableObject {
 
             let wifiAddress = await self.prefillWirelessIPFromUSBDevice(readyUSBDevice)
                 ?? record.resolvedWiFiAddress
+            guard !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
             if explicit {
                 self.beginManualUSBConnection(serial: readyUSBDevice.serial)
             } else {

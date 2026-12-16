@@ -1,8 +1,11 @@
 # Release secrets
 
-The Release workflow (`.github/workflows/release.yml`) needs seven GitHub
-Actions secrets. As of 2026-07-04 four are set; **three are missing**, which
-is why every tagged release fails in the "Preflight release secrets" step.
+The Verify release workflow (`.github/workflows/release.yml`) uses six GitHub
+Actions secrets to check packaging and signing. It has read-only repository
+access. Follow [the release workflow](../RELEASE_WORKFLOW.md) to publish the
+Xcode export and update the website.
+
+Secret status below was recorded on 2026-07-04.
 
 | Secret | Status | What it is |
 | --- | --- | --- |
@@ -12,7 +15,6 @@ is why every tagged release fails in the "Preflight release secrets" step.
 | `APPLE_ID` | ✅ set | Apple ID email used for notarization |
 | `APPLE_TEAM_ID` | ✅ set | Team ID (982T43ATCM, Nokofio Platforms Ltd) |
 | `SPARKLE_PRIVATE_ED_KEY` | ✅ set | Sparkle EdDSA private key for appcast signing |
-| `WEBSITE_REPO_TOKEN` | ✅ set | Token for publishing to the website repo |
 
 ## Producing the missing three (owner-only, ~10 minutes)
 
@@ -49,10 +51,8 @@ is why every tagged release fails in the "Preflight release secrets" step.
    gh secret set APP_SPECIFIC_PASSWORD        # paste the xxxx-xxxx-xxxx-xxxx value
    ```
 
-3. Re-run the failed Release run (or push the tag again). The preflight
-   passes, the workflow imports the cert into a throwaway keychain, signs,
-   notarizes, staples, and asserts the signature's `TeamIdentifier` matches
-   `APPLE_TEAM_ID` before anything is published.
+3. Rerun the verification job for the existing tag. Confirm that the signed
+   app's `TeamIdentifier` matches `APPLE_TEAM_ID` and the artifact checks pass.
 
 ## Why this matters beyond distribution
 

@@ -2,31 +2,24 @@
 set -euo pipefail
 
 APP="${1:-dist/PhoneRelay.app}"
+APP="${APP%/}"
+if [[ "$APP" != *.app || "$APP" == -* || -L "$APP" ]]; then
+  echo "error: expected an .app output path, got $APP" >&2
+  exit 1
+fi
+if [[ -e "$APP" && ! -f "$APP/Contents/Info.plist" ]]; then
+  echo "error: refusing to replace a non-bundle at $APP" >&2
+  exit 1
+fi
 APP_NAME="${APP_NAME:-Phone Relay}"
 PRODUCT_NAME="${PRODUCT_NAME:-PhoneRelay}"
-BUNDLE_ID="${BUNDLE_ID:-com.mallenkb.PhoneRelay}"
-APP_VERSION="${APP_VERSION:-1.0.46}"
-BUILD_NUMBER="${BUILD_NUMBER:-46}"
+BUNDLE_ID="${BUNDLE_ID:-com.mallenkb.PhoneRelay.macOS}"
+APP_VERSION="${APP_VERSION:-1.0.47}"
+BUILD_NUMBER="${BUILD_NUMBER:-47}"
 SPARKLE_FEED_URL="${SPARKLE_FEED_URL:-https://phonerelay.mallenkb.com/appcast.xml}"
 SPARKLE_PUBLIC_ED_KEY="${SPARKLE_PUBLIC_ED_KEY:-BRG3UL9d/8qtx7RJdobbGi1q87hpbEflfn1izHj/qgc=}"
-# Prefer a real Apple Development identity when one is in the keychain: TCC
-# grants (Local Network, Notifications) are keyed to the signing identity, and
-# ad-hoc signatures change every build, which silently revokes them.
-find_signing_identity_hash() {
-  local name_fragment="$1"
-  security find-identity -v -p codesigning 2>/dev/null \
-    | awk -v fragment="$name_fragment" 'index($0, fragment) { print $2; exit }' || true
-}
-
-if [ -z "${SIGNING_IDENTITY:-}" ]; then
-  # Use the certificate hash because Xcode may retain multiple valid
-  # development certificates with the same display name.
-  SIGNING_IDENTITY="$(find_signing_identity_hash "Apple Development: Marlon Alenya")"
-  if [ -z "$SIGNING_IDENTITY" ]; then
-    SIGNING_IDENTITY="$(find_signing_identity_hash "Apple Development:")"
-  fi
-  SIGNING_IDENTITY="${SIGNING_IDENTITY:--}"
-fi
+source "$(dirname "${BASH_SOURCE[0]}")/signing_identity.sh"
+select_signing_identity
 OPEN_AFTER_PACKAGE="${OPEN_AFTER_PACKAGE:-0}"
 RESOURCE_SCRCPY_SERVER="Sources/PhoneRelay/Resources/scrcpy-server"
 VENDORED_ADB="App/Vendor/adb"
@@ -47,6 +40,12 @@ APP_ENTITLEMENTS="scripts/PhoneRelay.release.entitlements"
 
 scripts/verify_tracked_artifacts.sh
 swift build -c release
+for dependency in "$HOST_BIN" "$RESOURCE_BUNDLE" "$SPARKLE_FRAMEWORK/Sparkle"; do
+  if [[ ! -e "$dependency" ]]; then
+    echo "error: missing required build output: $dependency" >&2
+    exit 1
+  fi
+done
 
 TMP_HELPERS="$(mktemp -d)"
 cleanup() {
@@ -60,15 +59,8 @@ mkdir -p "$BIN_DIR" "$RESOURCES_DIR" "$FRAMEWORKS_DIR" "$HELPER_BIN_DIR" "$LICEN
 cp "$HOST_BIN" "$BIN_DIR/$PRODUCT_NAME"
 chmod +x "$BIN_DIR/$PRODUCT_NAME"
 
-if [ -d "$RESOURCE_BUNDLE" ]; then
-  cp -R "$RESOURCE_BUNDLE" "$RESOURCES_DIR/PhoneRelay_PhoneRelay.bundle"
-fi
-
-if [ -d "$SPARKLE_FRAMEWORK" ]; then
-  cp -R "$SPARKLE_FRAMEWORK" "$FRAMEWORKS_DIR/Sparkle.framework"
-else
-  echo "warning: Sparkle.framework was not found at $SPARKLE_FRAMEWORK; in-app updates will not run in this bundle" >&2
-fi
+cp -R "$RESOURCE_BUNDLE" "$RESOURCES_DIR/PhoneRelay_PhoneRelay.bundle"
+cp -R "$SPARKLE_FRAMEWORK" "$FRAMEWORKS_DIR/Sparkle.framework"
 
 if [ -f "$PRECOMPILED_ASSETS_CAR" ] && [ -f "$PRECOMPILED_APP_ICON" ]; then
   cp "$PRECOMPILED_ASSETS_CAR" "$RESOURCES_DIR/Assets.car"
@@ -105,13 +97,7 @@ cp "$VENDORED_ADB" "$HELPER_BIN_DIR/adb"
 
 chmod +x "$HELPER_BIN_DIR/adb"
 
-ensure_framework_rpath() {
-  executable="$1"
-  rpath="@executable_path/../Frameworks"
-  if ! otool -l "$executable" | grep -Fq "path $rpath "; then
-    install_name_tool -add_rpath "$rpath" "$executable"
-  fi
-}
+source "$(dirname "${BASH_SOURCE[0]}")/framework_paths.sh"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

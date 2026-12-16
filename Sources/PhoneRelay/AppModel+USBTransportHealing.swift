@@ -97,6 +97,7 @@ extension AppModel {
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 guard !Task.isCancelled, let self else { return }
                 let macSerials = await Self.currentMacUSBSerialNumbers()
+                guard !Task.isCancelled else { return }
                 let output = await Task.detached {
                     adb.run(["devices", "-l"], timeout: Self.adbDeviceListTimeout)
                 }.value
@@ -128,6 +129,7 @@ extension AppModel {
                     }.value
                 }
             }
+            guard !Task.isCancelled else { return }
             self?.noteConnectionStall(
                 .usbNotReady,
                 detail: "macOS sees the phone on USB but adb never listed it. Unplug and replug the cable."

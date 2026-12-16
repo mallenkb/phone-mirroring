@@ -174,7 +174,7 @@ extension AppModel {
 
     private func presentCaptureCue(_ kind: CaptureCueKind) {
         captureCue = CaptureCue(kind: kind)
-        playCaptureSound(for: kind)
+        if !Logger.isRunningUnderXCTest { playCaptureSound(for: kind) }
     }
 
     /// Plays a distinct cue per capture action: the real macOS shutter for
@@ -302,14 +302,23 @@ extension AppModel {
     }
 
     private func startScreenRecording() {
+        guard !isFinalizingRecording else {
+            reportError("Recording is still saving", "Wait for the previous recording to finish saving and try again.")
+            return
+        }
+        guard let serial = selectedDevice.adbSerial, !serial.isEmpty else {
+            reportError("Recording couldn’t start", "Connect a phone and try again.")
+            return
+        }
+        screenRecordingSerial = serial
         isRecording = true
         DiagnosticsService.shared.capture(.recordingStarted)
         presentCaptureCue(.recordingStarted)
         screenRecordingRemotePaths = []
-        screenRecordingSessionToken = String(UUID().uuidString.prefix(8)).lowercased()
+        screenRecordingSessionToken = UUID().uuidString.lowercased()
+        let sessionToken = screenRecordingSessionToken
         resetScreenRecordingTouchTimeline()
         let adb = self.adb
-        let serial = selectedDevice.adbSerial
         let timeLimitSeconds = recordingTimeLimitSeconds
         // Sweep segments orphaned by crashed sessions — their session-scoped
         // names mean nothing else ever deletes them. Age-gated (>24h) so a
@@ -317,7 +326,7 @@ extension AppModel {
         Task.detached(priority: .utility) {
             _ = adb.run(Self.adbDeviceArguments(serial: serial) + [
                 "shell",
-                "find /sdcard -maxdepth 1 -name 'phonerelay-record-*.mp4' -mtime +0 -delete 2>/dev/null"
+                "find /sdcard -maxdepth 1 -type f -name 'phonerelay-record-????????-????-????-????-????????????-[0-9]*.mp4' -mtime +0 -delete 2>/dev/null"
             ], timeout: 10)
         }
         Task { [weak self] in
@@ -325,54 +334,69 @@ extension AppModel {
                 Self.androidScreenRecordingIsRunning(adb: adb, serial: serial)
             }.value
 
-            guard let self else { return }
-            if alreadyRunning {
-                _ = await Task.detached {
-                    adb.run(Self.adbDeviceArguments(serial: serial) + [
-                        "shell",
-                        "pkill -2 screenrecord >/dev/null 2>&1"
-                    ])
-                }.value
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard let self, self.isRecording, self.screenRecordingSessionToken == sessionToken else { return }
+            if alreadyRunning != false {
+                self.isRecording = false
+                self.screenRecordingSerial = nil
+                self.captureCue = nil
+                self.reportError("Recording couldn’t start", alreadyRunning == true
+                    ? "Stop the recording already running on the phone and try again."
+                    : "Couldn’t check the phone’s recording status. Check the connection and try again.")
+                return
             }
 
-            self.isRecording = true
             await self.enableRecordingTouchIndicators(adb: adb, serial: serial)
+            guard self.screenRecordingSessionToken == sessionToken else { return }
             guard self.isRecording else {
                 self.restoreRecordingTouchIndicatorsIfNeeded()
                 return
             }
-            self.startScreenRecordingMonitor(totalLimitSeconds: timeLimitSeconds)
+            self.startScreenRecordingMonitor(serial: serial, totalLimitSeconds: timeLimitSeconds)
         }
     }
 
     /// Not private: the mirror lifecycle in AppModel.swift stops recording
     /// when a session ends/switches transports (pure-move split).
     func stopScreenRecordingCleanup() {
-        presentCaptureCue(.recordingSaving)
         restoreRecordingTouchIndicatorsIfNeeded()
-        screenRecordingMonitorTask?.cancel()
+        let monitor = screenRecordingMonitorTask
+        monitor?.cancel()
         screenRecordingMonitorTask = nil
-        let remotePaths = screenRecordingRemotePaths.isEmpty
-            ? ["/sdcard/phonerelay-record-\(screenRecordingSessionToken)-0.mp4"]
-            : screenRecordingRemotePaths
+        let recordingSerial = screenRecordingSerial
+        screenRecordingSerial = nil
+        let remotePaths = screenRecordingRemotePaths
         screenRecordingRemotePaths = []
         let touchEvents = screenRecordingTouchEvents
         let segmentStarts = screenRecordingSegmentStarts
         let touchSize = screenRecordingTouchSize
         resetScreenRecordingTouchTimeline()
+        // A stop during startup has no process to interrupt or segment to save.
+        guard let serial = recordingSerial, !remotePaths.isEmpty else {
+            captureCue = nil
+            return
+        }
+        presentCaptureCue(.recordingSaving)
+        isFinalizingRecording = true
         let adb = self.adb
-        let serial = selectedDevice.adbSerial
+        let sessionToken = screenRecordingSessionToken
         let outputDirectory = recordingOutputDirectory()
         Task { [weak self] in
+            // A detached adb launch can outlive cancellation of its monitor.
+            // Wait for it, then signal only processes writing this session's files.
+            await monitor?.value
             await Task.detached {
                 _ = adb.run(Self.adbDeviceArguments(serial: serial) + [
                     "shell",
-                    "pkill -2 screenrecord >/dev/null 2>&1"
+                    "pkill -2 -f '\(Self.recordingProcessPattern(sessionToken))' >/dev/null 2>&1"
                 ])
             }.value
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             let result = await Task.detached { () async -> Result<URL, RecordingError> in
+                // A failed signal or slow finalization must not lead to pulling
+                // and deleting a file the phone is still writing.
+                guard Self.androidScreenRecordingIsRunning(adb: adb, serial: serial) == false else {
+                    return .failure(.runtime("Couldn’t confirm that recording stopped. The files remain on the phone."))
+                }
                 let didAccess = outputDirectory?.startAccessingSecurityScopedResource() ?? false
                 defer {
                     if didAccess {
@@ -381,31 +405,33 @@ extension AppModel {
                 }
                 do {
                     let directory = try MediaCaptureService.outputDirectory(outputDirectory)
-                    let url = directory.appendingPathComponent(MediaCaptureService.filename(
+                    let finalURL = directory.appendingPathComponent(MediaCaptureService.filename(
                         kind: "Screen-Recording",
                         extension: "mp4"
                     ))
+                    // Keep partial pulls and concurrent saves out of one another's way.
+                    let staging = directory.appendingPathComponent(".PhoneRelay-\(UUID().uuidString)", isDirectory: true)
+                    try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+                    defer { try? FileManager.default.removeItem(at: staging) }
+                    let url = staging.appendingPathComponent(finalURL.lastPathComponent)
                     var pulledSegments: [URL] = []
-                    var pullOutput = ""
                     for (index, remotePath) in remotePaths.enumerated() {
                         let destination = remotePaths.count == 1
                             ? url
-                            : directory.appendingPathComponent("PhoneRelay-recording-segment-\(index).mp4")
-                        pullOutput += adb.run(Self.adbDeviceArguments(serial: serial) + [
+                            : staging.appendingPathComponent("segment-\(index).mp4")
+                        let pull = adb.runResult(Self.adbDeviceArguments(serial: serial) + [
                             "pull", remotePath,
                             destination.path
                         ], timeout: 120)
-                        if FileManager.default.fileExists(atPath: destination.path) {
-                            pulledSegments.append(destination)
+                        guard pull.succeeded else {
+                            return .failure(.pullFailed(Self.oneLine(pull.output)))
                         }
-                    }
-
-                    _ = adb.run(Self.adbDeviceArguments(serial: serial) + [
-                        "shell",
-                        "rm -f \(remotePaths.joined(separator: " ")) >/dev/null 2>&1"
-                    ])
-                    guard !pulledSegments.isEmpty else {
-                        return .failure(.pullFailed(Self.oneLine(pullOutput)))
+                        let asset = AVURLAsset(url: destination)
+                        let tracks = try await asset.loadTracks(withMediaType: .video)
+                        guard !tracks.isEmpty else {
+                            return .failure(.runtime("Recording segment \(index + 1) has no video track."))
+                        }
+                        pulledSegments.append(destination)
                     }
                     let touchTimelineEvents = await Self.touchTimelineEvents(
                         events: touchEvents,
@@ -414,12 +440,6 @@ extension AppModel {
                     )
                     if pulledSegments.count > 1 {
                         try await Self.mergeRecordingSegments(pulledSegments, into: url)
-                        for segment in pulledSegments {
-                            try? FileManager.default.removeItem(at: segment)
-                        }
-                    }
-                    guard FileManager.default.fileExists(atPath: url.path) else {
-                        return .failure(.pullFailed(Self.oneLine(pullOutput)))
                     }
                     if !touchTimelineEvents.isEmpty {
                         do {
@@ -435,12 +455,18 @@ extension AppModel {
                     guard FileManager.default.fileExists(atPath: url.path) else {
                         return .failure(.runtime("The recording was not left at the expected save path after touch overlay processing."))
                     }
-                    return .success(url)
+                    try FileManager.default.moveItem(at: url, to: finalURL)
+                    _ = adb.run(Self.adbDeviceArguments(serial: serial) + [
+                        "shell",
+                        "rm -f \(remotePaths.joined(separator: " ")) >/dev/null 2>&1"
+                    ])
+                    return .success(finalURL)
                 } catch {
                     return .failure(.runtime(error.localizedDescription))
                 }
             }.value
 
+            self?.isFinalizingRecording = false
             switch result {
             case .success(let url):
                 Logger.log("Saved screen recording: \(url.path)")
@@ -465,10 +491,9 @@ extension AppModel {
         }
     }
 
-    private func startScreenRecordingMonitor(totalLimitSeconds: Int? = nil) {
+    private func startScreenRecordingMonitor(serial: String, totalLimitSeconds: Int? = nil) {
         screenRecordingMonitorTask?.cancel()
         let adb = self.adb
-        let serial = selectedDevice.adbSerial
         let sessionToken = screenRecordingSessionToken
         screenRecordingMonitorTask = Task { [weak self] in
             let startedAt = Date()
@@ -490,9 +515,10 @@ extension AppModel {
                 let output = await Task.detached {
                     adb.run(Self.adbDeviceArguments(serial: serial) + [
                         "shell",
-                        "rm -f \(remotePath); screenrecord --time-limit \(segmentSeconds) \(remotePath) >/dev/null 2>&1 & echo started"
+                        "screenrecord --time-limit \(segmentSeconds) \(remotePath) >/dev/null 2>&1 & echo started"
                     ])
                 }.value
+                guard !Task.isCancelled, self.isRecording, self.screenRecordingSessionToken == sessionToken else { return }
                 guard output.lowercased().contains("started") else {
                     self.isRecording = false
                     self.screenRecordingMonitorTask = nil
@@ -506,11 +532,11 @@ extension AppModel {
                 while !Task.isCancelled && waitedSeconds < segmentSeconds {
                     try? await Task.sleep(nanoseconds: 5_000_000_000)
                     waitedSeconds += 5
-                    guard self.isRecording else { return }
+                    guard !Task.isCancelled, self.isRecording else { return }
                     let running = await Task.detached {
                         Self.androidScreenRecordingIsRunning(adb: adb, serial: serial)
                     }.value
-                    if !running {
+                    if running == false {
                         break
                     }
                 }
@@ -836,12 +862,21 @@ extension AppModel {
         }
     }
 
-    nonisolated private static func androidScreenRecordingIsRunning(adb: ADBController, serial: String?) -> Bool {
-        let output = adb.run(Self.adbDeviceArguments(serial: serial) + [
+    nonisolated private static func recordingProcessPattern(_ sessionToken: String) -> String {
+        "^(/system/bin/)?screenrecord --time-limit [0-9]+ /sdcard/phonerelay-record-\(sessionToken)-[0-9]+[.]mp4[[:space:]]*$"
+    }
+
+    nonisolated private static func androidScreenRecordingIsRunning(adb: ADBController, serial: String) -> Bool? {
+        let result = adb.runResult(Self.adbDeviceArguments(serial: serial) + [
             "shell",
-            "if pgrep -x screenrecord >/dev/null 2>&1; then echo running; else echo stopped; fi"
+            "pgrep -x screenrecord >/dev/null 2>&1; case $? in 0) echo running;; 1) echo stopped;; *) exit 2;; esac"
         ])
-        return output.lowercased().contains("running")
+        guard result.succeeded else { return nil }
+        switch result.output.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "running": return true
+        case "stopped": return false
+        default: return nil
+        }
     }
 
     private func enableRecordingTouchIndicators(adb: ADBController, serial: String?) async {

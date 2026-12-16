@@ -103,12 +103,16 @@ final class MirrorSession {
         } else {
             maxFps = await Self.resolvedAutomaticMaxFps(serial: serial)
         }
+        guard !Task.isCancelled, !didStop, !isStopping else { return }
         Logger.log("MirrorSession audio enabled=\(audioEnabled) serial=\(serial ?? "default")")
         let stream = ScrcpyVideoStream(port: localPort, expectsAudio: audioEnabled)
+        // The server parses bits per second as a signed Java int.
+        let requestedMbps = max(1, model?.mirrorBitRateMbps ?? 8)
+        let bitRateMbps = requestedMbps <= Int(Int32.max) / 1_000_000 ? requestedMbps : 8
         let host = ScrcpyServerHost(options: ScrcpyServerHost.Options(
             scid: scid,
             localPort: localPort,
-            videoBitRate: UInt32(max(1, model?.mirrorBitRateMbps ?? 8)) * 1_000_000,
+            videoBitRate: UInt32(bitRateMbps) * 1_000_000,
             maxSize: UInt16(clamping: model?.mirrorMaxSize ?? 1600),
             maxFps: UInt16(clamping: maxFps),
             audio: audioEnabled,
@@ -188,6 +192,8 @@ final class MirrorSession {
                 Self.stopHostOffMain(host)
                 return
             }
+            // A running server may never deliver even the stream header.
+            startFirstFrameDeadlineIfNeeded()
         } catch let error as ScrcpyServerHost.HostError {
             startupTask = nil
             serverHost = nil
@@ -267,8 +273,7 @@ final class MirrorSession {
         var rates = Set<Int>()
         let scalarPattern = #"(?:fps|peakRefreshRate|mRefreshRate|refreshRate)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)"#
         for value in regexCapturedDoubles(pattern: scalarPattern, in: output) {
-            let rounded = Int(value.rounded())
-            if rounded > 0 {
+            if let rounded = Int(exactly: value.rounded()), rounded > 0 {
                 rates.insert(rounded)
             }
         }
@@ -276,8 +281,7 @@ final class MirrorSession {
         let alternativesPattern = #"alternativeRefreshRates\s*=\s*\[([^\]]+)\]"#
         for list in regexCapturedStrings(pattern: alternativesPattern, in: output) {
             for value in regexCapturedDoubles(pattern: #"([0-9]+(?:\.[0-9]+)?)"#, in: list) {
-                let rounded = Int(value.rounded())
-                if rounded > 0 {
+                if let rounded = Int(exactly: value.rounded()), rounded > 0 {
                     rates.insert(rounded)
                 }
             }
@@ -507,7 +511,7 @@ final class MirrorSession {
 
     // MARK: - Stream lifecycle
 
-    private func handleHeader(_ header: ScrcpyVideoStream.StreamHeader) {
+    func handleHeader(_ header: ScrcpyVideoStream.StreamHeader) {
         guard Self.isValidStreamSize(width: header.width, height: header.height) else {
             Logger.log("MirrorSession rejected invalid header size: \(header.width)x\(header.height)")
             stop(reason: "invalid stream header")
@@ -518,6 +522,9 @@ final class MirrorSession {
         streamDeviceName = header.deviceName
         Logger.log("MirrorSession header: device=\(header.deviceName) codec=\(String(format: "0x%08x", header.codecID)) size=\(header.width)x\(header.height)")
         controlChannel?.updateDeviceSize(width: header.width, height: header.height)
+        // Keep the full decoding allowance once the header arrives.
+        firstFrameDeadlineTask?.cancel()
+        firstFrameDeadlineTask = nil
         startFirstFrameDeadlineIfNeeded()
     }
 
@@ -555,7 +562,7 @@ final class MirrorSession {
         notifyReadyToDisplay()
     }
 
-    private func startFirstFrameDeadlineIfNeeded() {
+    func startFirstFrameDeadlineIfNeeded() {
         guard windowController == nil, firstFrameDeadlineTask == nil else { return }
         firstFrameDeadlineTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: Self.firstFrameTimeoutNanoseconds)
@@ -565,7 +572,7 @@ final class MirrorSession {
                   !self.isStopping,
                   self.windowController == nil else { return }
             self.firstFrameDeadlineTask = nil
-            Logger.log("MirrorSession first-frame timeout after stream header; ending stalled launch")
+            Logger.log("MirrorSession first-frame timeout; ending stalled launch")
             self.stop(reason: "first-frame timeout")
         }
     }
@@ -594,12 +601,11 @@ final class MirrorSession {
             connection.cancel()
             return
         }
-        let channel = ScrcpyControlChannel(connection: connection, startConnection: false)
+        let channel = ScrcpyControlChannel(connection: connection, startConnection: false) { [weak self] text in
+            Task { @MainActor in self?.clipboardBridge?.deviceClipboardChanged(text) }
+        }
         if streamWidth > 0, streamHeight > 0 {
             channel.updateDeviceSize(width: streamWidth, height: streamHeight)
-        }
-        channel.onDeviceClipboard = { [weak self] text in
-            Task { @MainActor in self?.clipboardBridge?.deviceClipboardChanged(text) }
         }
         controlChannel = channel
 
@@ -624,32 +630,40 @@ final class MirrorSession {
         }
     }
 
-    private func scheduleAutomaticScreenOffIfNeeded() {
-        guard model?.mirrorScreenOffAfterThirtySecondsEnabled ?? true else { return }
+    func scheduleAutomaticScreenOffIfNeeded() {
         screenOffTask?.cancel()
+        screenOffTask = nil
+        screenOffDeadline = nil
+        guard windowController != nil, !didStop, !isStopping,
+              model?.mirrorScreenOffAfterThirtySecondsEnabled == true else { return }
         recordMirrorActivity()
-        screenOffTask = Task { [weak self] in
-            while !Task.isCancelled {
-                let delay = await MainActor.run { () -> TimeInterval? in
-                    guard let self, !self.didStop, !self.isStopping else { return nil }
-                    guard let deadline = self.screenOffDeadline else { return 0.5 }
-                    return max(0, deadline.timeIntervalSinceNow)
-                }
-                guard let delay else { return }
-                if delay > 0 {
-                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                    guard !Task.isCancelled else { return }
-                }
-                let shouldTurnOff = await MainActor.run { () -> Bool in
-                    guard let self, !self.didStop, !self.isStopping else { return false }
-                    guard NSApp.isActive else { return false }
-                    guard let deadline = self.screenOffDeadline else { return false }
-                    return Self.shouldTurnScreenOff(now: Date(), deadline: deadline)
-                }
-                if shouldTurnOff {
-                    await self?.applyIdlePowerSaving()
-                    return
-                }
+        screenOffTask = Self.idlePowerTask(
+            deadline: { [weak self] in
+                guard let self, !self.didStop, !self.isStopping,
+                      self.model?.mirrorScreenOffAfterThirtySecondsEnabled == true else { return nil }
+                return self.screenOffDeadline
+            },
+            isActive: { NSApp.isActive },
+            turnOff: { [weak self] in self?.applyIdlePowerSaving() }
+        )
+    }
+
+    static func idlePowerTask(
+        deadline: @escaping () -> Date?,
+        isActive: @escaping () -> Bool,
+        turnOff: @escaping () -> Void
+    ) -> Task<Void, Never> {
+        Task {
+            while !Task.isCancelled, let nextDeadline = deadline() {
+                // An expired deadline while the app is inactive must still yield
+                // the main actor so activation and cancellation can run.
+                let delay = min(Self.automaticScreenOffDelay, max(0.5, nextDeadline.timeIntervalSinceNow))
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled, let currentDeadline = deadline() else { return }
+                guard isActive(),
+                      Self.shouldTurnScreenOff(now: Date(), deadline: currentDeadline) else { continue }
+                turnOff()
+                return
             }
         }
     }
@@ -681,7 +695,7 @@ final class MirrorSession {
 
     /// Turns the phone display off after the idle timeout while keeping the
     /// mirror stream running.
-    private func applyIdlePowerSaving() async {
+    private func applyIdlePowerSaving() {
         turnDeviceScreenOff(reason: "idle \(Int(Self.automaticScreenOffDelay))s")
         screenOffDeadline = nil
     }

@@ -105,9 +105,13 @@ enum DiagnosticsBundleService {
         var deviceNames: [String]
     }
 
-    /// Writes the redacted bundle and returns the zip URL. Blocking (file IO
+    /// Writes the redacted bundle to the selected URL. Blocking (file IO
     /// + `ditto`); call off the main thread.
-    nonisolated static func writeBundle(_ contents: Contents, to destination: URL) throws {
+    nonisolated static func writeBundle(
+        _ contents: Contents,
+        to destination: URL,
+        launchCompressor: (Process) throws -> Void = { try $0.run() }
+    ) throws {
         let staging = FileManager.default.temporaryDirectory
             .appendingPathComponent("PhoneRelayDiagnostics-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
@@ -136,16 +140,20 @@ enum DiagnosticsBundleService {
             atomically: true, encoding: .utf8
         )
 
-        try? FileManager.default.removeItem(at: destination)
+        // Keep the previous export intact if compression or saving fails.
+        let archive = staging.deletingLastPathComponent()
+            .appendingPathComponent(staging.lastPathComponent + ".zip", isDirectory: false)
+        defer { try? FileManager.default.removeItem(at: archive) }
         let ditto = Process()
         ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        ditto.arguments = ["-c", "-k", "--sequesterRsrc", staging.path, destination.path]
-        try ditto.run()
+        ditto.arguments = ["-c", "-k", "--sequesterRsrc", staging.path, archive.path]
+        try launchCompressor(ditto)
         ditto.waitUntilExit()
         guard ditto.terminationStatus == 0 else {
             throw NSError(domain: "DiagnosticsBundle", code: Int(ditto.terminationStatus), userInfo: [
                 NSLocalizedDescriptionKey: "Could not compress the diagnostics bundle."
             ])
         }
+        try Data(contentsOf: archive, options: .mappedIfSafe).write(to: destination, options: .atomic)
     }
 }

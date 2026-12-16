@@ -9,8 +9,26 @@ if [[ ! -d "$APP" ]]; then
 fi
 
 INFO="$APP/Contents/Info.plist"
+source "$(dirname "${BASH_SOURCE[0]}")/framework_paths.sh"
+EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INFO")"
+verify_framework_paths "$APP/Contents/MacOS/$EXECUTABLE"
+
 ADB_HELPER="$APP/Contents/Resources/bin/adb"
 SCRCPY_SERVER="$APP/Contents/Resources/scrcpy-server"
+RESOURCE_BUNDLE="$APP/Contents/Resources/PhoneRelay_PhoneRelay.bundle"
+HELPER_APK="$RESOURCE_BUNDLE/Contents/Resources/PhoneRelayHelper.apk"
+# SwiftPM's command-line build can emit a flat bundle instead of Xcode's layout.
+if [[ ! -f "$HELPER_APK" ]]; then
+  HELPER_APK="$RESOURCE_BUNDLE/PhoneRelayHelper.apk"
+fi
+if [[ ! -f "$HELPER_APK" ]] || ! /usr/bin/unzip -tqq "$HELPER_APK"; then
+  echo "error: missing or invalid PhoneRelayHelper.apk in $RESOURCE_BUNDLE" >&2
+  exit 1
+fi
+if [[ ! -f "$APP/Contents/Frameworks/Sparkle.framework/Sparkle" ]]; then
+  echo "error: missing embedded Sparkle framework" >&2
+  exit 1
+fi
 
 if [[ ! -x "$ADB_HELPER" ]]; then
   echo "error: release app is missing the executable adb helper: $ADB_HELPER" >&2
@@ -34,7 +52,7 @@ fi
 /usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription" "$INFO" >/dev/null
 bonjour_services="$(/usr/libexec/PlistBuddy -c "Print :NSBonjourServices" "$INFO")"
 for service in _adb._tcp _adb-tls-connect._tcp _adb-tls-pairing._tcp; do
-  if ! printf '%s\n' "$bonjour_services" | grep -qx "    $service"; then
+  if ! printf '%s\n' "$bonjour_services" | grep -Fxq "    $service"; then
     echo "error: Info.plist is missing Bonjour service $service" >&2
     exit 1
   fi
@@ -51,6 +69,7 @@ codesign -d --entitlements :- "$APP" >"$app_entitlements" 2>/dev/null || {
   echo "error: could not read app entitlements from $APP" >&2
   exit 1
 }
+plutil -lint "$app_entitlements" >/dev/null
 
 if [[ -f "$APP/Contents/embedded.provisionprofile" ]]; then
   profile_plist="$tmpdir/embedded-profile.plist"
@@ -73,7 +92,12 @@ if [[ -f "$APP/Contents/embedded.provisionprofile" ]]; then
   fi
 fi
 
-if plutil -extract com.apple.security.app-sandbox raw "$app_entitlements" -o - >/dev/null 2>&1; then
+# PlistBuddy uses ':' as the path separator. Dots in entitlement names are literal.
+has_entitlement() {
+  /usr/libexec/PlistBuddy -c "Print :$2" "$1" >/dev/null 2>&1
+}
+
+if has_entitlement "$app_entitlements" com.apple.security.app-sandbox; then
   echo "error: release app must not be sandboxed; App Sandbox breaks adb Wi-Fi handoff." >&2
   exit 1
 fi
@@ -81,23 +105,24 @@ fi
 for forbidden in \
   com.apple.security.cs.allow-dyld-environment-variables \
   com.apple.security.cs.disable-library-validation; do
-  if plutil -extract "$forbidden" raw "$app_entitlements" -o - >/dev/null 2>&1; then
+  if has_entitlement "$app_entitlements" "$forbidden"; then
     echo "error: release app contains forbidden hardened-runtime exception: $forbidden" >&2
     exit 1
   fi
 done
 
-while IFS= read -r -d '' helper; do
-  helper_entitlements="$tmpdir/$(basename "$helper").entitlements.plist"
-  if codesign -d --entitlements :- "$helper" >"$helper_entitlements" 2>/dev/null; then
-    for forbidden in com.apple.security.app-sandbox com.apple.security.inherit; do
-      if plutil -extract "$forbidden" raw "$helper_entitlements" -o - >/dev/null 2>&1; then
-        echo "error: release helper must not carry $forbidden: $helper" >&2
-        exit 1
-      fi
-    done
-  fi
-done < <(find "$APP/Contents" -type f \( -name adb -o -name 'scrcpy-server' \) -print0)
+helper_entitlements="$tmpdir/adb.entitlements.plist"
+codesign -d --entitlements :- "$ADB_HELPER" >"$helper_entitlements"
+# A signed executable without an entitlement blob produces empty output.
+if [[ -s "$helper_entitlements" ]]; then
+  plutil -lint "$helper_entitlements" >/dev/null
+  for forbidden in com.apple.security.app-sandbox com.apple.security.inherit; do
+    if has_entitlement "$helper_entitlements" "$forbidden"; then
+      echo "error: release helper must not carry $forbidden: $ADB_HELPER" >&2
+      exit 1
+    fi
+  done
+fi
 
 codesign --verify --deep --strict --verbose=2 "$APP" >/dev/null
 echo "Release artifact verified: $APP"

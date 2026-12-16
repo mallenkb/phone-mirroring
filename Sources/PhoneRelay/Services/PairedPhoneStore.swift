@@ -41,7 +41,8 @@ struct PairedPhoneStore {
         for suite in suiteNames {
             guard let defaults = UserDefaults(suiteName: suite) else { continue }
             for record in records(in: defaults) where !storedRecords.contains(where: { existing in
-                existing.id == record.id || existing.lastAddress == record.lastAddress
+                existing.id == record.id || (existing.lastAddress == record.lastAddress
+                    && !Self.conflictingSerials(existing.resolvedUSBSerial, record.resolvedUSBSerial))
             }) {
                 storedRecords.append(record)
             }
@@ -244,6 +245,11 @@ struct PairedPhoneStore {
         ).first
     }
 
+    private static func conflictingSerials(_ first: String?, _ second: String?) -> Bool {
+        guard let first, let second else { return false }
+        return first != second
+    }
+
     private func matchingRecordIndexes(
         in records: [PairedPhoneRecord],
         id: String,
@@ -256,6 +262,11 @@ struct PairedPhoneStore {
         let wifiHost = wifiAddress.flatMap(Self.host)
         let exactMatches = records.indices.filter { index in
             let record = records[index]
+            // A model name or a reassigned DHCP address cannot override two
+            // different known hardware identities.
+            if record.id != id && Self.conflictingSerials(usbSerial, record.resolvedUSBSerial) {
+                return false
+            }
             return record.id == id
                 || record.lastAddress == address
                 || (usbSerial != nil && record.resolvedUSBSerial == usbSerial)
@@ -269,12 +280,16 @@ struct PairedPhoneStore {
                 )
         }
         if !exactMatches.isEmpty {
+            if Set(exactMatches.compactMap { records[$0].resolvedUSBSerial }).count > 1 {
+                return exactMatches.filter { records[$0].id == id }
+            }
             return exactMatches
         }
 
         guard !Self.isSpecificDeviceName(displayName) else { return [] }
         let genericMatches = records.indices.filter { index in
             !Self.isSpecificDeviceName(records[index].displayName)
+                && !Self.conflictingSerials(usbSerial, records[index].resolvedUSBSerial)
         }
         guard let latestGenericIndex = genericMatches.max(by: {
             records[$0].lastConnected < records[$1].lastConnected

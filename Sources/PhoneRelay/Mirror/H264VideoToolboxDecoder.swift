@@ -139,15 +139,16 @@ final class H264VideoToolboxDecoder {
 
         var blockBuffer: CMBlockBuffer?
         let bufferSize = avcc.count
-        let memoryBlock = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        // Core Media takes ownership on success and frees with the block allocator.
+        guard let memoryBlock = malloc(bufferSize) else { return nil }
         avcc.withUnsafeBytes { src in
-            memoryBlock.update(from: src.bindMemory(to: UInt8.self).baseAddress!, count: bufferSize)
+            memoryBlock.copyMemory(from: src.baseAddress!, byteCount: bufferSize)
         }
         let status = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
             memoryBlock: memoryBlock,
             blockLength: bufferSize,
-            blockAllocator: kCFAllocatorDefault,
+            blockAllocator: kCFAllocatorMalloc,
             customBlockSource: nil,
             offsetToData: 0,
             dataLength: bufferSize,
@@ -155,7 +156,7 @@ final class H264VideoToolboxDecoder {
             blockBufferOut: &blockBuffer
         )
         guard status == noErr, let blockBuffer else {
-            memoryBlock.deallocate()
+            free(memoryBlock)
             return nil
         }
 

@@ -313,7 +313,8 @@ enum Tooling {
         let result = runResult(name, arguments: arguments, timeout: overrideTimeout)
         if result.timedOut {
             let timeout: TimeInterval = overrideTimeout ?? (name == "adb" ? 5 : 30)
-            return "\(name) timed out after \(Int(timeout))s: \(arguments.joined(separator: " "))"
+            // Callers log this string. Arguments can include pairing codes and message text.
+            return "\(name) timed out after \(Int(timeout))s"
         }
         return result.output
     }

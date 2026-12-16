@@ -155,11 +155,9 @@ final class NotificationForwarder {
                 unchangedPolls = 0
             }
 
-            let dump = await Task.detached(priority: .utility) {
-                Self.fetchDump(serial: serial)
-            }.value
-
-            if !Task.isCancelled, let dump {
+            if let dump = await currentDump(serial: serial, fetch: { serial in
+                await Task.detached(priority: .utility) { Self.fetchDump(serial: serial) }.value
+            }) {
                 let fingerprint = dump.hashValue
                 if fingerprint == lastDumpFingerprint {
                     unchangedPolls += 1
@@ -173,6 +171,13 @@ final class NotificationForwarder {
             let interval = Self.pollInterval(unchangedPolls: unchangedPolls, base: pollInterval)
             try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
         }
+    }
+
+    /// A poll may complete after the user has selected a different phone.
+    func currentDump(serial: String, fetch: (String) async -> String?) async -> String? {
+        let dump = await fetch(serial)
+        guard !Task.isCancelled, model?.selectedDevice.adbSerial == serial else { return nil }
+        return dump
     }
 
     /// Records the baseline silently on the first pass for a device; afterwards
@@ -405,7 +410,7 @@ final class NotificationForwarder {
     /// Returns a cached icon URL only when the file still exists on disk; a stale
     /// temp-dir entry (the OS clears the temporary directory) falls through to a
     /// fresh fetch instead of handing back a dead path.
-    private func cachedIcon(_ cache: [String: URL], key: String) -> URL? {
+    func cachedIcon(_ cache: [String: URL], key: String) -> URL? {
         guard let url = cache[key], FileManager.default.fileExists(atPath: url.path) else { return nil }
         return url
     }
@@ -467,21 +472,22 @@ final class NotificationForwarder {
             defer { try? FileManager.default.removeItem(at: apkURL) }
             let pull = Tooling.runResult("adb", arguments: ["-s", serial, "pull", apkPath, apkURL.path], timeout: 8)
             guard pull.succeeded else { continue }
-            guard let iconPath = launcherIconPath(in: apkURL) else { continue }
-
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-            process.arguments = ["-p", apkURL.path, iconPath]
-            do {
-                let data = try runProcessCapturingData(process, timeout: 4)
-                guard !data.isEmpty else { continue }
-                try data.write(to: iconURL)
-                return iconURL
-            } catch {
-                continue
-            }
+            if extractLauncherIcon(from: apkURL, to: iconURL) { return iconURL }
         }
         return nil
+    }
+
+    nonisolated static func extractLauncherIcon(from apkURL: URL, to iconURL: URL) -> Bool {
+        guard let iconPath = launcherIconPath(in: apkURL) else { return false }
+        // Drain both pipes while unzip runs, including icons larger than a pipe buffer.
+        let icon = Tooling.runDataResult("unzip", arguments: ["-p", apkURL.path, iconPath], timeout: 4)
+        guard icon.succeeded, !icon.data.isEmpty else { return false }
+        do {
+            try icon.data.write(to: iconURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     private nonisolated static func apkPaths(for pkg: String, serial: String) -> [String] {
@@ -577,22 +583,6 @@ final class NotificationForwarder {
         }
     }
 
-    private nonisolated static func runProcessCapturingData(_ process: Process, timeout: TimeInterval) throws -> Data {
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
-        try process.run()
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning, Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
-        if process.isRunning {
-            process.terminate()
-            return Data()
-        }
-        return pipe.fileHandleForReading.readDataToEndOfFile()
-    }
-
     private nonisolated static func sanitizedFilename(_ value: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
         return value.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }.reduce(into: "") {
@@ -669,13 +659,20 @@ final class NotificationForwarder {
         return entries
     }
 
+    // Package names later become arguments to Android shell commands. Check
+    // both new records and previously delivered banners before using them.
+    nonisolated static func isValidSourcePackage(_ package: String) -> Bool {
+        package.range(of: #"\A[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*\z"#,
+                      options: .regularExpression) != nil
+    }
+
     /// Whether an entry should reach the Mac: drop group summaries and ongoing /
     /// foreground-service items, and anything with neither title nor text.
     nonisolated static func isForwardable(_ entry: Entry) -> Bool {
         if entry.flags & (flagGroupSummary | flagOngoingEvent | flagForegroundService) != 0 {
             return false
         }
-        return !(entry.title.isEmpty && entry.text.isEmpty)
+        return isValidSourcePackage(entry.pkg) && !(entry.title.isEmpty && entry.text.isEmpty)
     }
 
     /// Heuristic for a one-time / security-code notification (2FA, OTP, login
@@ -688,7 +685,7 @@ final class NotificationForwarder {
 
     nonisolated static func isLikelySecurityCode(title: String, text: String) -> Bool {
         let haystack = "\(title) \(text)"
-        guard let code = firstStandaloneCode(in: haystack) else { return false }
+        guard firstStandaloneCode(in: haystack) != nil else { return false }
         let lowered = haystack.lowercased()
         let keywords = [
             "code", "otp", "one-time", "one time", "verification", "verify",
@@ -700,7 +697,8 @@ final class NotificationForwarder {
         }
         // No keyword: only suppress when the body is essentially just the code,
         // so "Order #1234 shipped" or "Meeting at 1430" still come through.
-        return text.trimmingCharacters(in: .whitespacesAndNewlines) == code
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return firstStandaloneCode(in: body) == body
     }
 
     /// First run of 4–8 digits bounded by non-digits (so 10-digit phone numbers
@@ -719,7 +717,8 @@ final class NotificationForwarder {
 
     /// Pure diff used by `deliver`: forwardable entries not yet seen, in order.
     nonisolated static func unseenForwardable(_ entries: [Entry], seen: Set<String>) -> [Entry] {
-        entries.filter { isForwardable($0) && !seen.contains($0.fingerprint) }
+        var known = seen
+        return entries.filter { isForwardable($0) && known.insert($0.fingerprint).inserted }
     }
 
     /// Extracts a value from an Android bundle dump line, e.g.

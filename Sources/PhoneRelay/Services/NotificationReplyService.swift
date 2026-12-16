@@ -26,7 +26,11 @@ enum NotificationReplyService {
         func hasID(_ suffix: String) -> Bool { attributes["resource-id"]?.hasSuffix("/" + suffix) == true }
         var enabled: Bool { attributes["enabled"] == "true" }
         var center: (Int, Int)? {
-            let numbers = (attributes["bounds"] ?? "").split { !$0.isNumber }.compactMap { Int($0) }
+            // Never turn an offscreen negative coordinate into a tap on the screen.
+            guard let bounds = attributes["bounds"],
+                  bounds.range(of: #"^\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]$"#,
+                               options: .regularExpression) != nil else { return nil }
+            let numbers = bounds.split { !$0.isNumber }.compactMap { Int32($0).map(Int.init) }
             guard numbers.count == 4, numbers[2] > numbers[0], numbers[3] > numbers[1] else { return nil }
             return ((numbers[0] + numbers[2]) / 2, (numbers[1] + numbers[3]) / 2)
         }
@@ -48,7 +52,8 @@ enum NotificationReplyService {
 
     static func parseHierarchy(_ output: String) -> [Node]? {
         guard output.utf8.count < 2_000_000,
-              let start = output.range(of: "<?xml"), let end = output.range(of: "</hierarchy>") else { return nil }
+              let start = output.range(of: "<?xml"),
+              let end = output[start.upperBound...].range(of: "</hierarchy>") else { return nil }
         let parser = XMLParser(data: Data(output[start.lowerBound..<end.upperBound].utf8))
         let delegate = Hierarchy()
         parser.shouldResolveExternalEntities = false
