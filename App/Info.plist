@@ -38,6 +38,8 @@
 	<string>NSApplication</string>
 	<key>SUAllowsAutomaticUpdates</key>
 	<true/>
+	<key>SUAutomaticallyUpdate</key>
+	<true/>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUEnableInstallerLauncherService</key>

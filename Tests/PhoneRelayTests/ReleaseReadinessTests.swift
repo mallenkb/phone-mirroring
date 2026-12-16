@@ -360,6 +360,7 @@ final class ReleaseReadinessTests: XCTestCase {
             XCTAssertEqual(plist["SUPublicEDKey"] as? String, expectedKey, plistPath)
             XCTAssertEqual(plist["SUEnableAutomaticChecks"] as? Bool, true, plistPath)
             XCTAssertEqual(plist["SUAllowsAutomaticUpdates"] as? Bool, true, plistPath)
+            XCTAssertEqual(plist["SUAutomaticallyUpdate"] as? Bool, true, plistPath)
             XCTAssertEqual(plist["SUScheduledCheckInterval"] as? Int, 86_400, plistPath)
         }
 
@@ -372,6 +373,7 @@ final class ReleaseReadinessTests: XCTestCase {
             XCTAssertEqual(Self.shellDefault(named: "SPARKLE_PUBLIC_ED_KEY", in: script), expectedKey)
             XCTAssertTrue(script.contains("<key>SUFeedURL</key>"), scriptName)
             XCTAssertTrue(script.contains("<key>SUPublicEDKey</key>"), scriptName)
+            XCTAssertTrue(script.contains("<key>SUAutomaticallyUpdate</key>\n  <true/>"), scriptName)
         }
     }
 
@@ -404,6 +406,8 @@ final class ReleaseReadinessTests: XCTestCase {
         XCTAssertTrue(releaseWorkflow.contains("dist/sparkle/appcast.xml"))
         XCTAssertTrue(pagesWorkflow.contains("gh release download --repo \"$REPO\" --pattern appcast.xml --output docs/appcast.xml --clobber"))
         XCTAssertTrue(sparkleScript.contains("ditto -c -k --keepParent"))
+        XCTAssertTrue(sparkleScript.contains("$stage/Phone Relay.app"))
+        XCTAssertFalse(sparkleScript.contains("--informational-update-versions"))
         XCTAssertTrue(sparkleScript.contains("generate_appcast"))
         XCTAssertTrue(sparkleScript.contains("unset SPARKLE_PRIVATE_KEY"))
         XCTAssertTrue(sparkleScript.contains("phonerelay-sparkle-key.XXXXXX"))

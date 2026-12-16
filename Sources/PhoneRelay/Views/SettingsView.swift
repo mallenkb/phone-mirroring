@@ -5,6 +5,8 @@ struct SettingsView: View {
     @ObservedObject var model: AppModel
     @State private var selectedTab: SettingsTab = .devices
     @State private var isCustomQualityEditing = false
+    @AppStorage("SUEnableAutomaticChecks") private var checksForUpdates = true
+    @AppStorage("SUAutomaticallyUpdate") private var downloadsUpdates = true
 
     private enum SettingsTab: String, CaseIterable, Identifiable {
         case devices = "Devices"
@@ -729,6 +731,23 @@ struct SettingsView: View {
     private var aboutTab: some View {
         VStack(alignment: .leading, spacing: 18) {
             aboutIdentityGroup
+
+            SettingsGroup(title: "Updates") {
+                toggleRow(
+                    icon: "arrow.clockwise",
+                    isOn: $checksForUpdates,
+                    title: "Check for updates automatically",
+                    subtitle: "Phone Relay checks once a day while the app is running."
+                )
+                rowDivider
+                toggleRow(
+                    icon: "arrow.down.circle",
+                    isOn: $downloadsUpdates,
+                    title: "Download and install updates automatically",
+                    subtitle: "Download updates in the background and install them when you quit Phone Relay."
+                )
+                .disabled(!checksForUpdates)
+            }
 
             SettingsGroup(title: "Privacy Policy") {
                 aboutBlock(

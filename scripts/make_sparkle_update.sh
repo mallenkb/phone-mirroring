@@ -38,7 +38,14 @@ mkdir -p "$OUT_DIR"
 rm -f "$ZIP_PATH"
 
 echo "Creating Sparkle update archive -> $ZIP_PATH"
-ditto -c -k --keepParent "$APP_IN" "$ZIP_PATH"
+# Sparkle can find an app across a bundle ID change by its installed name.
+# Match the DMG and CFBundleDisplayName even when Xcode exports PhoneRelay.app.
+(
+  stage="$(mktemp -d)"
+  trap 'rm -rf -- "$stage"' EXIT
+  ditto "$APP_IN" "$stage/Phone Relay.app"
+  ditto -c -k --keepParent "$stage/Phone Relay.app" "$ZIP_PATH"
+)
 
 if [ -n "${SPARKLE_RELEASE_NOTES:-}" ] && [ -f "$SPARKLE_RELEASE_NOTES" ]; then
   cp "$SPARKLE_RELEASE_NOTES" "$OUT_DIR/${ZIP_NAME%.*}.${SPARKLE_RELEASE_NOTES##*.}"
@@ -48,13 +55,8 @@ args=(
   "--download-url-prefix" "$DOWNLOAD_PREFIX"
   "--link" "$RELEASE_LINK"
   "--maximum-versions" "${SPARKLE_MAXIMUM_VERSIONS:-3}"
+  "$OUT_DIR"
 )
-# Build 47 changed the bundle ID and signing team. Send earlier installations
-# to the release page for the one-time manual upgrade, including skipped builds.
-if [[ "$(defaults read "$APP_IN/Contents/Info" CFBundleIdentifier)" == com.mallenkb.PhoneRelay.macOS ]]; then
-  args+=("--informational-update-versions" "<47")
-fi
-args+=("$OUT_DIR")
 
 echo "Generating Sparkle appcast in $OUT_DIR"
 if [ -n "${SPARKLE_PRIVATE_KEY:-}" ]; then

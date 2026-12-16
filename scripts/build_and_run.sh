@@ -260,6 +260,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <true/>
   <key>SUAllowsAutomaticUpdates</key>
   <true/>
+  <key>SUAutomaticallyUpdate</key>
+  <true/>
   <key>SUScheduledCheckInterval</key>
   <integer>86400</integer>
 </dict>

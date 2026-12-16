@@ -2,9 +2,15 @@
   "assets": [
     {
       "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.47/appcast.xml",
-      "digest": "sha256:97fa3b325ac06a60a589e724769dcc99f83843365efd23c3efc3eab272aa6eda",
+      "digest": "sha256:aa6ca14fddbf8d224ed3f95350f05f93475d7cbb8ade30565788e12de74e314a",
       "name": "appcast.xml",
-      "size": 1051
+      "size": 910
+    },
+    {
+      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.47/PhoneRelay-1.0.47-update.zip",
+      "digest": "sha256:26cb411c30429a3cdc6941bbfb9efb498f48328036bf4e3bd2d7dd9c6d75b96e",
+      "name": "PhoneRelay-1.0.47-update.zip",
+      "size": 20139891
     },
     {
       "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.47/PhoneRelay-1.0.47.dmg",
