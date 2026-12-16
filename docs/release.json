@@ -1,26 +1,26 @@
 {
   "assets": [
     {
-      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.46/appcast.xml",
-      "digest": "sha256:7e3ee0ed8ae031aa63a59e53dc7d47400b0da02e1427f95d0057798981075595",
+      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.47/appcast.xml",
+      "digest": "sha256:97fa3b325ac06a60a589e724769dcc99f83843365efd23c3efc3eab272aa6eda",
       "name": "appcast.xml",
-      "size": 902
+      "size": 1051
     },
     {
-      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.46/PhoneRelay-1.0.46.dmg",
-      "digest": "sha256:d8a62d615f92e94cafe07d30b985dd35cf5487f6315d3bee5738c1c1a6a6e857",
-      "name": "PhoneRelay-1.0.46.dmg",
-      "size": 20753357
+      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.47/PhoneRelay-1.0.47.dmg",
+      "digest": "sha256:297bd56ce9ce9bdc0d05fee564a0a4f3c6496694695a92c2c527921427aa8568",
+      "name": "PhoneRelay-1.0.47.dmg",
+      "size": 20801274
     },
     {
-      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.46/PhoneRelay-1.0.46.zip",
-      "digest": "sha256:30d91f3e634352246c009f16fa1f0ddd9417b5446f6837163030b97203fc6dcb",
-      "name": "PhoneRelay-1.0.46.zip",
-      "size": 20099928
+      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.47/PhoneRelay-1.0.47.zip",
+      "digest": "sha256:34b3d47ac806dc6eea849359d6e423bfc2a9409ab9b18e7c3f8a0aa20208ccf9",
+      "name": "PhoneRelay-1.0.47.zip",
+      "size": 20139233
     }
   ],
-  "html_url": "https://github.com/mallenkb/phone-mirroring/releases/tag/v1.0.46",
-  "name": "Phone Relay v1.0.46",
-  "published_at": "2026-10-16T18:51:14Z",
-  "tag_name": "v1.0.46"
+  "html_url": "https://github.com/mallenkb/phone-mirroring/releases/tag/v1.0.47",
+  "name": "Phone Relay v1.0.47",
+  "published_at": "2026-12-16T13:09:51Z",
+  "tag_name": "v1.0.47"
 }
