@@ -284,7 +284,7 @@
 				CODE_SIGN_ENTITLEMENTS = PhoneRelay.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 47;
+				CURRENT_PROJECT_VERSION = 48;
 				DEVELOPMENT_TEAM = 982T43ATCM;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -296,7 +296,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.0.47;
+				MARKETING_VERSION = 1.0.48;
 				PRODUCT_BUNDLE_IDENTIFIER = com.mallenkb.PhoneRelay;
 				PRODUCT_MODULE_NAME = PhoneRelayApp;
 				PRODUCT_NAME = PhoneRelay;
@@ -312,9 +312,8 @@
 				CODE_SIGN_ENTITLEMENTS = ../scripts/PhoneRelay.release.entitlements;
 				CODE_SIGN_IDENTITY = "Developer ID Application";
 				CODE_SIGN_STYLE = Manual;
-				PROVISIONING_PROFILE_SPECIFIER = "Marlon Phone Relay Developer ID";
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 47;
+				CURRENT_PROJECT_VERSION = 48;
 				DEVELOPMENT_TEAM = F26Q954N7N;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -326,10 +325,11 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.0.47;
+				MARKETING_VERSION = 1.0.48;
 				PRODUCT_BUNDLE_IDENTIFIER = com.mallenkb.PhoneRelay.macOS;
 				PRODUCT_MODULE_NAME = PhoneRelayApp;
 				PRODUCT_NAME = PhoneRelay;
+				PROVISIONING_PROFILE_SPECIFIER = "Marlon Phone Relay Developer ID";
 				SKIP_INSTALL = NO;
 			};
 			name = Release;
