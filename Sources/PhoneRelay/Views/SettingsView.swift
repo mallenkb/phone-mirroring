@@ -220,6 +220,16 @@ struct SettingsView: View {
                 }
             }
             .padding(14)
+
+            rowDivider
+
+            scrollingPickerRow(
+                icon: "film",
+                title: "Video format",
+                subtitle: model.mirrorVideoFormatSummary
+            ) {
+                mirrorVideoFormatPicker
+            }
         }
     }
 
@@ -1155,6 +1165,17 @@ struct SettingsView: View {
         Picker("", selection: $model.mirrorScrollFeel) {
             ForEach(MirrorScrollFeel.allCases) { feel in
                 Text(feel.title).tag(feel)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .fixedSize()
+    }
+
+    private var mirrorVideoFormatPicker: some View {
+        Picker("", selection: $model.mirrorVideoFormat) {
+            ForEach(MirrorVideoFormat.allCases) { format in
+                Text(format.title).tag(format)
             }
         }
         .labelsHidden()

@@ -265,3 +265,15 @@ of these on purpose, update this file in the same commit.
 
 21. **`dist/`, `scrcpy-source/`, `PhoneRelay.app/` stay untracked.** The git
     pack already carries ~430 MB of historical binaries; don't add more.
+
+## Video format
+
+22. **H.265 must never strand a session.** The format is chosen once, when a
+    session starts. If the phone can't encode H.265, or no picture arrives,
+    that phone is remembered by hardware serial
+    (`MirrorQuality.videoSupportByPhone`) and the mirror relaunches with
+    H.264. A failure that can't be tied to a phone must not use H.265, or the
+    fallback would loop. Only text naming the video encoder counts as a format
+    failure: a dropped connection must not mark a good phone. Automatic stays
+    on H.264 until `automaticUsesH265OverWiFi` is turned on after real-phone
+    comparison.

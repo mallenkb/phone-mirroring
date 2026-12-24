@@ -213,7 +213,7 @@ final class ScrcpyVideoStreamTests: XCTestCase {
     func testExtractAnnexBNALUnitsSplitsOnBothStartCodes() {
         let data = Data([0, 0, 0, 1, 7, 0x10, 0, 0, 1, 8, 0x20, 0, 0, 1, 5, 1, 2, 3])
         XCTAssertEqual(
-            H264VideoToolboxDecoder.extractAnnexBNALUnits(data),
+            MirrorVideoDecoder.extractAnnexBNALUnits(data),
             [Data([7, 0x10]), Data([8, 0x20]), Data([5, 1, 2, 3])]
         )
     }
@@ -221,18 +221,18 @@ final class ScrcpyVideoStreamTests: XCTestCase {
     func testExtractAnnexBNALUnitsIgnoresBytesBeforeFirstStartCode() {
         let data = Data([0xAA, 0xBB, 0, 0, 0, 1, 9, 0, 0, 1, 1, 2])
         XCTAssertEqual(
-            H264VideoToolboxDecoder.extractAnnexBNALUnits(data),
+            MirrorVideoDecoder.extractAnnexBNALUnits(data),
             [Data([9]), Data([1, 2])]
         )
     }
 
     func testExtractAnnexBNALUnitsEmptyInput() {
-        XCTAssertTrue(H264VideoToolboxDecoder.extractAnnexBNALUnits(Data()).isEmpty)
+        XCTAssertTrue(MirrorVideoDecoder.extractAnnexBNALUnits(Data()).isEmpty)
     }
 
     func testLiveMirrorSamplesUseImmediateDisplayInsteadOfStreamPTS() throws {
         let source = try String(
-            contentsOfFile: "Sources/PhoneRelay/Mirror/H264VideoToolboxDecoder.swift",
+            contentsOfFile: "Sources/PhoneRelay/Mirror/MirrorVideoDecoder.swift",
             encoding: .utf8
         )
 

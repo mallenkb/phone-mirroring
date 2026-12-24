@@ -4,7 +4,7 @@ import Foundation
 import Network
 
 /// Orchestrates a single in-process mirror session: spawns the scrcpy server,
-/// reads the H.264 stream, decodes via VideoToolbox, pushes samples into the
+/// reads the H.264 or H.265 stream, decodes via VideoToolbox, pushes samples into the
 /// `MirrorRenderView`, and forwards input back over the control socket.
 @MainActor
 final class MirrorSession {
@@ -42,7 +42,13 @@ final class MirrorSession {
     private var startupTask: Task<Void, Error>?
     private var stream: ScrcpyVideoStream?
     private var audioPlayer: MirrorAudioPlayer?
-    private var decoder = H264VideoToolboxDecoder()
+    private var decoder = MirrorVideoDecoder(codec: .h264)
+    /// The format this session asked the phone for, fixed when it starts.
+    var videoSelection = MirrorVideoSelection()
+    var videoSupportStore = MirrorVideoSupportStore()
+    /// Set when H.265 gave no usable picture; the model relaunches with H.264.
+    private(set) var didFailOnVideoFormat = false
+    private var firstPictureAt: Date?
     private(set) var controlChannel: ScrcpyControlChannel?
     /// Uses Android's clipboard protocol, preserving Unicode and line breaks.
     /// Callers must read back the focused phone editor before attempting Send.
@@ -71,6 +77,11 @@ final class MirrorSession {
     /// never deliver a decoded frame afterward. The audio stall watchdog cannot
     /// cover video-only sessions, so bound this initial visual readiness phase.
     nonisolated static let firstFrameTimeoutNanoseconds: UInt64 = 8_000_000_000
+    /// Once an H.265 stream has announced itself its first picture is due at
+    /// once, so give up sooner and fall back to H.264.
+    nonisolated static let h265FirstFrameTimeoutNanoseconds: UInt64 = 4_000_000_000
+    /// A display failure this soon after the first picture is the format's fault.
+    nonisolated static let h265DecodeFailureWindow: TimeInterval = 10
 
     var onSessionEnded: ((NSRect?) -> Void)?
     var onReadyToDisplay: (() -> Void)?
@@ -90,6 +101,7 @@ final class MirrorSession {
     }
 
     var usesHostWindow: Bool { hostWindow != nil }
+    var hasPicture: Bool { windowController != nil }
 
     func start() async throws {
         guard windowController == nil else { throw SessionError.alreadyRunning }
@@ -103,7 +115,16 @@ final class MirrorSession {
         } else {
             maxFps = await Self.resolvedAutomaticMaxFps(serial: serial)
         }
+        let videoSelection = await MirrorVideoSelection.resolve(
+            format: model?.mirrorVideoFormat ?? .automatic,
+            serial: serial,
+            isWireless: AppModel.isWirelessTransport(serial: serial, network: model?.selectedDevice.network ?? ""),
+            store: videoSupportStore
+        )
         guard !Task.isCancelled, !didStop, !isStopping else { return }
+        self.videoSelection = videoSelection
+        let decoder = MirrorVideoDecoder(codec: videoSelection.codec)
+        self.decoder = decoder
         Logger.log("MirrorSession audio enabled=\(audioEnabled) serial=\(serial ?? "default")")
         let stream = ScrcpyVideoStream(port: localPort, expectsAudio: audioEnabled)
         // The server parses bits per second as a signed Java int.
@@ -116,6 +137,7 @@ final class MirrorSession {
             maxSize: UInt16(clamping: model?.mirrorMaxSize ?? 1600),
             maxFps: UInt16(clamping: maxFps),
             audio: audioEnabled,
+            videoCodec: videoSelection.codec,
             serial: serial
         ))
 
@@ -131,8 +153,8 @@ final class MirrorSession {
                 self.handleHeader(header)
             }
         }
-        stream.onPacket = { [weak self] packet in
-            self?.decoder.feed(packet)
+        stream.onPacket = { packet in
+            decoder.feed(packet)
         }
         stream.onResize = { [weak self] width, height in
             Task { @MainActor in
@@ -157,7 +179,7 @@ final class MirrorSession {
                    String(describing: error).localizedCaseInsensitiveContains("audio") {
                     self.model?.disableMirrorAudioAfterSessionFailure()
                 }
-                self.stop(reason: "stream error")
+                self.stopAfterServerFailure(reason: "stream error")
             }
         }
         decoder.onSample = { [weak self] sample, isKeyFrame in
@@ -179,7 +201,7 @@ final class MirrorSession {
                        ScrcpyServerHost.isRecoverableAudioStartupFailure(code: code, output: output) {
                         self.model?.disableMirrorAudioAfterSessionFailure()
                     }
-                    self.stop(reason: "phone server exited code=\(code)")
+                    self.stopAfterServerFailure(reason: "phone server exited code=\(code)")
                 }
             }
 
@@ -250,6 +272,34 @@ final class MirrorSession {
         if let serverHost {
             Self.stopHostOffMain(serverHost)
         }
+    }
+
+    /// An H.265 session that dies before its first picture may simply be a
+    /// phone that can't encode H.265. The socket closes a moment before the
+    /// server's error text arrives, so wait briefly, then read the reason.
+    private func stopAfterServerFailure(reason: String) {
+        guard videoSelection.codec == .h265, windowController == nil, let serverHost else {
+            stop(reason: reason)
+            return
+        }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard let self, !self.didStop, !self.isStopping else { return }
+            if ScrcpyServerHost.isVideoEncoderFailure(output: serverHost.capturedOutput) {
+                self.stopForVideoFormatFailure(reason: reason)
+            } else {
+                self.stop(reason: reason)
+            }
+        }
+    }
+
+    private func stopForVideoFormatFailure(reason: String) {
+        guard !didStop, !isStopping else { return }
+        if let phoneID = videoSelection.phoneID {
+            videoSupportStore[phoneID].h265Failed = true
+            didFailOnVideoFormat = true
+        }
+        stop(reason: "H.265 failed: \(reason)")
     }
 
     private nonisolated static func startHostOffMain(
@@ -530,11 +580,19 @@ final class MirrorSession {
 
     private func handleDecodedSample(_ sample: CMSampleBuffer, isKeyFrame: Bool) {
         if let windowController {
+            if videoSelection.codec == .h265,
+               windowController.renderView.hasDisplayFailure,
+               let firstPictureAt,
+               Date().timeIntervalSince(firstPictureAt) < Self.h265DecodeFailureWindow {
+                stopForVideoFormatFailure(reason: "picture could not be shown")
+                return
+            }
             windowController.renderView.enqueue(sample, isKeyFrame: isKeyFrame)
             return
         }
 
         guard streamWidth > 0, streamHeight > 0, let model else { return }
+        firstPictureAt = Date()
         firstFrameDeadlineTask?.cancel()
         firstFrameDeadlineTask = nil
         let deviceName = streamDeviceName
@@ -564,8 +622,13 @@ final class MirrorSession {
 
     func startFirstFrameDeadlineIfNeeded() {
         guard windowController == nil, firstFrameDeadlineTask == nil else { return }
+        // Before the header, silence is as likely to be the connection.
+        let isWaitingOnH265Picture = videoSelection.codec == .h265 && streamWidth > 0
+        let timeout = isWaitingOnH265Picture
+            ? Self.h265FirstFrameTimeoutNanoseconds
+            : Self.firstFrameTimeoutNanoseconds
         firstFrameDeadlineTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: Self.firstFrameTimeoutNanoseconds)
+            try? await Task.sleep(nanoseconds: timeout)
             guard !Task.isCancelled,
                   let self,
                   !self.didStop,
@@ -573,7 +636,11 @@ final class MirrorSession {
                   self.windowController == nil else { return }
             self.firstFrameDeadlineTask = nil
             Logger.log("MirrorSession first-frame timeout; ending stalled launch")
-            self.stop(reason: "first-frame timeout")
+            if isWaitingOnH265Picture {
+                self.stopForVideoFormatFailure(reason: "first-frame timeout")
+            } else {
+                self.stop(reason: "first-frame timeout")
+            }
         }
     }
 

@@ -39,6 +39,7 @@ final class ScrcpyServerHost: @unchecked Sendable {
         var maxSize: UInt16 = 1600
         var maxFps: UInt16 = 60
         var audio: Bool = false
+        var videoCodec: MirrorVideoCodec = .h264
         var serial: String?
     }
 
@@ -205,7 +206,7 @@ final class ScrcpyServerHost: @unchecked Sendable {
             "control=true",
             "tunnel_forward=false",
             "send_dummy_byte=false",
-            "video_codec=h264",
+            "video_codec=\(options.videoCodec.rawValue)",
             "video_bit_rate=\(options.videoBitRate)",
             "max_size=\(options.maxSize)",
             "max_fps=\(options.maxFps)",
@@ -218,6 +219,32 @@ final class ScrcpyServerHost: @unchecked Sendable {
         ]
 
         return args
+    }
+
+    /// Prints the phone's encoders and exits without mirroring. Cleanup is off
+    /// because in this mode it would delete the jar just pushed.
+    static let listEncodersArguments = [
+        "shell",
+        "CLASSPATH=\(devicePath)",
+        "app_process",
+        "/",
+        "com.genymobile.scrcpy.Server",
+        serverVersion,
+        "log_level=info",
+        "list_encoders=true",
+        "cleanup=false"
+    ]
+
+    /// The server names the video encoder when it cannot create one or it
+    /// rejects the format. A dropped connection prints neither line, so it is
+    /// never mistaken for a format problem.
+    static func isVideoEncoderFailure(output: String) -> Bool {
+        output.localizedCaseInsensitiveContains("video encoder")
+            || output.localizedCaseInsensitiveContains("Capture/encoding error")
+    }
+
+    var capturedOutput: String {
+        stateLock.withLock { state.stdoutBuffer + state.stderrBuffer }
     }
 
     static func isSamsungAudioStackCrash(code: Int32, output: String) -> Bool {
@@ -255,10 +282,12 @@ final class ScrcpyServerHost: @unchecked Sendable {
     }
 
     private func adbBaseArgs() -> [String] {
-        if let serial = options.serial, !serial.isEmpty {
-            return ["-s", serial]
-        }
-        return []
+        Self.adbBaseArguments(serial: options.serial)
+    }
+
+    static func adbBaseArguments(serial: String?) -> [String] {
+        guard let serial, !serial.isEmpty else { return [] }
+        return ["-s", serial]
     }
 
     private func wakeDevice() {

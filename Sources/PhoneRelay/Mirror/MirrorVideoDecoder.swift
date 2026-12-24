@@ -2,55 +2,61 @@ import Foundation
 import CoreMedia
 import VideoToolbox
 
-/// Converts the Annex-B H.264 packets scrcpy emits into `CMSampleBuffer`s
-/// ready for `AVSampleBufferDisplayLayer`.
+/// Converts the Annex-B H.264 or H.265 packets scrcpy emits into
+/// `CMSampleBuffer`s ready for `AVSampleBufferDisplayLayer`.
 ///
 /// scrcpy's Android MediaCodec produces Annex-B byte streams: NAL units
 /// separated by either 3- or 4-byte start codes (`0x000001` / `0x00000001`).
-/// VideoToolbox / AVSampleBufferDisplayLayer want the AVCC variant — each
+/// VideoToolbox / AVSampleBufferDisplayLayer want the AVCC/HVCC variant — each
 /// NAL prefixed with its 4-byte big-endian length. We swap start codes for
-/// length prefixes, build a `CMVideoFormatDescription` from the SPS/PPS
+/// length prefixes, build a `CMVideoFormatDescription` from the parameter sets
 /// found in the scrcpy "config" packet, then wrap every subsequent NAL
 /// burst in a `CMSampleBuffer`.
-final class H264VideoToolboxDecoder {
+///
+/// The codec is fixed for the decoder's lifetime: `feed` runs on the stream
+/// queue, and a session never changes format once it has started.
+final class MirrorVideoDecoder {
     /// Delivers a decoded sample plus whether it's a keyframe (IDR), so the
     /// renderer can resync on a keyframe after a display-layer flush.
     typealias SampleHandler = (CMSampleBuffer, Bool) -> Void
 
+    let codec: MirrorVideoCodec
     private var formatDescription: CMVideoFormatDescription?
-    private var spsData: Data?
-    private var ppsData: Data?
+    /// Latest parameter sets (SPS/PPS, plus VPS for H.265) by NAL type.
+    private var parameterSets: [UInt8: Data] = [:]
     private var pendingConfigNALUnits: [Data] = []
     private var loggedPacketCount = 0
     private var totalSampleCount = 0
 
     var onSample: SampleHandler?
 
-    /// Feed a scrcpy packet. Config packets refresh SPS/PPS; media packets
+    init(codec: MirrorVideoCodec) {
+        self.codec = codec
+    }
+
+    /// Feed a scrcpy packet. Config packets refresh parameter sets; media packets
     /// produce a sample buffer.
     func feed(_ packet: ScrcpyVideoStream.VideoPacket) {
         let nalUnits = Self.extractAnnexBNALUnits(packet.payload)
         if loggedPacketCount < 8 {
             loggedPacketCount += 1
             let firstBytes = packet.payload.prefix(8).map { String(format: "%02x", $0) }.joined(separator: " ")
-            Logger.log("H264 packet config=\(packet.isConfig) key=\(packet.isKeyFrame) bytes=\(packet.payload.count) nals=\(nalUnits.count) first=\(firstBytes)")
+            Logger.log("\(codec.title) packet config=\(packet.isConfig) key=\(packet.isKeyFrame) bytes=\(packet.payload.count) nals=\(nalUnits.count) first=\(firstBytes)")
         }
         if packet.isConfig {
             pendingConfigNALUnits = nalUnits
             for nal in nalUnits {
                 guard let first = nal.first else { continue }
-                let nalType = first & 0x1F
-                switch nalType {
-                case 7: spsData = nal
-                case 8: ppsData = nal
-                default: break
+                let nalType = codec.nalType(firstByte: first)
+                if codec.parameterSetTypes.contains(nalType) {
+                    parameterSets[nalType] = nal
                 }
             }
             rebuildFormatDescription()
             return
         }
 
-        // Some scrcpy builds prepend SPS/PPS to keyframes inline. Strip those
+        // Some scrcpy builds prepend parameter sets to keyframes inline. Strip those
         // and refresh the format description if they differ.
         var slices: [Data] = []
         let mergedNALUnits: [Data]
@@ -63,20 +69,14 @@ final class H264VideoToolboxDecoder {
 
         for nal in mergedNALUnits {
             guard let first = nal.first else { continue }
-            let nalType = first & 0x1F
-            switch nalType {
-            case 7:
-                if spsData != nal {
-                    spsData = nal
-                    rebuildFormatDescription()
-                }
-            case 8:
-                if ppsData != nal {
-                    ppsData = nal
-                    rebuildFormatDescription()
-                }
-            default:
+            let nalType = codec.nalType(firstByte: first)
+            guard codec.parameterSetTypes.contains(nalType) else {
                 slices.append(nal)
+                continue
+            }
+            if parameterSets[nalType] != nal {
+                parameterSets[nalType] = nal
+                rebuildFormatDescription()
             }
         }
         guard !slices.isEmpty, let formatDescription else { return }
@@ -89,39 +89,51 @@ final class H264VideoToolboxDecoder {
         // First few frames for startup visibility, then a periodic heartbeat so
         // we can confirm the stream is still flowing without spamming the log.
         if totalSampleCount <= 3 || totalSampleCount % 120 == 0 {
-            Logger.log("H264 sample created #\(totalSampleCount) size=\(packet.payload.count) key=\(packet.isKeyFrame)")
+            Logger.log("\(codec.title) sample created #\(totalSampleCount) size=\(packet.payload.count) key=\(packet.isKeyFrame)")
         }
         onSample?(sample, packet.isKeyFrame)
     }
 
     private func rebuildFormatDescription() {
-        guard let sps = spsData, let pps = ppsData else { return }
+        let sets = codec.parameterSetTypes.compactMap { parameterSets[$0] }
+        guard sets.count == codec.parameterSetTypes.count else { return }
+        let sizes = sets.map(\.count)
         var newFormat: CMVideoFormatDescription?
-        let status = sps.withUnsafeBytes { spsRaw -> OSStatus in
-            pps.withUnsafeBytes { ppsRaw -> OSStatus in
-                let spsBase = spsRaw.bindMemory(to: UInt8.self).baseAddress!
-                let ppsBase = ppsRaw.bindMemory(to: UInt8.self).baseAddress!
-                let pointers: [UnsafePointer<UInt8>] = [spsBase, ppsBase]
-                let sizes = [sps.count, pps.count]
-                return pointers.withUnsafeBufferPointer { pointersBuf in
-                    sizes.withUnsafeBufferPointer { sizesBuf in
-                        CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                            allocator: kCFAllocatorDefault,
-                            parameterSetCount: 2,
-                            parameterSetPointers: pointersBuf.baseAddress!,
-                            parameterSetSizes: sizesBuf.baseAddress!,
-                            nalUnitHeaderLength: 4,
-                            formatDescriptionOut: &newFormat
-                        )
-                    }
-                }
+        let status = Data(sets.joined()).withUnsafeBytes { raw -> OSStatus in
+            guard var next = raw.bindMemory(to: UInt8.self).baseAddress else {
+                return kCMFormatDescriptionError_InvalidParameter
+            }
+            let pointers = sizes.map { size -> UnsafePointer<UInt8> in
+                defer { next += size }
+                return next
+            }
+            switch codec {
+            case .h264:
+                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: pointers.count,
+                    parameterSetPointers: pointers,
+                    parameterSetSizes: sizes,
+                    nalUnitHeaderLength: 4,
+                    formatDescriptionOut: &newFormat
+                )
+            case .h265:
+                return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: pointers.count,
+                    parameterSetPointers: pointers,
+                    parameterSetSizes: sizes,
+                    nalUnitHeaderLength: 4,
+                    extensions: nil,
+                    formatDescriptionOut: &newFormat
+                )
             }
         }
         if status == noErr {
             formatDescription = newFormat
-            Logger.log("H264 format description ready")
+            Logger.log("\(codec.title) format description ready")
         } else {
-            Logger.log("H264 format description creation failed: \(status)")
+            Logger.log("\(codec.title) format description creation failed: \(status)")
         }
     }
 

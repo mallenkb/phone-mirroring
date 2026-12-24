@@ -355,6 +355,14 @@ extension AppModel {
                 self.lastMirrorWindowFrame = finalMirrorFrame
                 self.connectionWindow?.setFrame(finalMirrorFrame, display: false)
             }
+            if session.didFailOnVideoFormat {
+                // The phone is fine and the failure is remembered, so go
+                // straight back in; the next session picks H.264.
+                Logger.log("Relaunching mirror with H.264 serial=\(serial ?? "default")")
+                self.showConnectionWindow(startsQRCodePairing: false)
+                self.launchNativeMirror(serial: serial)
+                return
+            }
             if self.startUSBWiFiHandoffTakeoverIfAvailable(
                 usbSerial: endedSerial,
                 finalMirrorFrame: finalMirrorFrame

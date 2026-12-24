@@ -126,6 +126,9 @@ final class MirrorRenderView: NSView {
         trackingArea = area
     }
 
+    /// The display layer rejected or failed to decode what it was given.
+    var hasDisplayFailure: Bool { sampleBufferDisplayLayer.status == .failed }
+
     func enqueue(_ sample: CMSampleBuffer, isKeyFrame: Bool) {
         if sampleBufferDisplayLayer.status == .failed {
             // A flush resets the decoder, which can then only resume from a
