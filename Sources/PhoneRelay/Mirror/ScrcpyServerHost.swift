@@ -43,7 +43,7 @@ final class ScrcpyServerHost: @unchecked Sendable {
     }
 
     /// scrcpy server protocol version. Must match the bundled jar.
-    static let serverVersion = "4.0"
+    static let serverVersion = "5.2"
     static let devicePath = "/data/local/tmp/scrcpy-server.jar"
     private static let maxCapturedOutputCharacters = 64 * 1024
     private static let maxLoggedChunkCharacters = 4 * 1024

@@ -134,6 +134,29 @@ final class ScrcpyServerHostTests: XCTestCase {
         XCTAssertFalse(arguments.contains("stay_awake=true"))
     }
 
+    /// The server refuses to start when the version argument differs from its
+    /// own, so a jar swap without the constant (or the reverse) breaks mirroring.
+    func testServerVersionArgumentMatchesTheBundledServer() throws {
+        let arguments = ScrcpyServerHost.serverArguments(for: .init(scid: 1, localPort: 1))
+        let entryPoint = try XCTUnwrap(arguments.firstIndex(of: "com.genymobile.scrcpy.Server"))
+        XCTAssertEqual(arguments[entryPoint + 1], ScrcpyServerHost.serverVersion)
+
+        let path = try XCTUnwrap(Tooling.scrcpyServerPath())
+        let unzip = Process()
+        let output = Pipe()
+        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        unzip.arguments = ["-p", path, "classes.dex"]
+        unzip.standardOutput = output
+        try unzip.run()
+        let dex = output.fileHandleForReading.readDataToEndOfFile()
+        unzip.waitUntilExit()
+
+        // Dex strings are stored as a length byte, the text, then a NUL.
+        let version = Data(ScrcpyServerHost.serverVersion.utf8)
+        let entry = Data([UInt8(version.count)]) + version + Data([0])
+        XCTAssertNotNil(dex.range(of: entry), "Bundled scrcpy-server is not \(ScrcpyServerHost.serverVersion)")
+    }
+
     func testSamsungAudioStackCrashDetection() {
         XCTAssertTrue(ScrcpyServerHost.isSamsungAudioStackCrash(
             code: 134,
