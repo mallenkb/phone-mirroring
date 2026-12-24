@@ -131,6 +131,17 @@ struct DiscoveredPhone: Identifiable, Equatable, Hashable {
                 return false
             }
         }
+
+        /// One phone can announce several services under one name. The
+        /// encrypted one wins, then port 5555, then pairing.
+        var preference: Int {
+            switch self {
+            case .wirelessDebugging: return 3
+            case .connectable: return 2
+            case .legacyTCPIP: return 1
+            case .pairable: return 0
+            }
+        }
     }
     /// mDNS service instance name; stable across Wireless-debugging sessions.
     let id: String
@@ -243,7 +254,12 @@ struct ConnectionHealthSnapshot: Equatable {
 /// next launch can auto-reconnect just like a Bluetooth device.
 struct PairedPhoneRecord: Codable, Identifiable, Equatable, Hashable {
     var id: String
+    /// The phone's model. It helps recognize the phone, so show `title` instead.
     var displayName: String
+    /// The name set on the phone itself, once it has been read.
+    var phoneName: String?
+    /// The name the user gave this phone in Settings.
+    var customName: String?
     var lastAddress: String
     var usbSerial: String?
     /// Last Wi-Fi IP observed over a trusted transport such as USB. This is
@@ -260,6 +276,12 @@ struct PairedPhoneRecord: Codable, Identifiable, Equatable, Hashable {
     /// DHCP lease changes on the same SSID, so it's the anchor we use to find the
     /// phone's new IP after it moves (see `WiFiAddressRecovery`).
     var wifiMACAddress: String?
+    /// The phone has been seen offering encrypted Wi-Fi, so it is worth a short
+    /// wait for that before port 5555 is used.
+    var offersEncryptedWiFi: Bool?
+    /// When the phone last turned down an encrypted connection while port 5555
+    /// worked. Usually this Mac isn't paired with it.
+    var encryptedWiFiRefusedAt: Date?
     var firstPaired: Date
     var lastConnected: Date
     var autoConnectSuspended: Bool
@@ -335,6 +357,8 @@ struct PairedPhoneRecord: Codable, Identifiable, Equatable, Hashable {
     private enum CodingKeys: String, CodingKey {
         case id
         case displayName
+        case phoneName
+        case customName
         case lastAddress
         case usbSerial
         case observedWiFiIPAddress
@@ -342,6 +366,8 @@ struct PairedPhoneRecord: Codable, Identifiable, Equatable, Hashable {
         case wifiAddressLastVerifiedAt
         case wifiNetworkFingerprint
         case wifiMACAddress
+        case offersEncryptedWiFi
+        case encryptedWiFiRefusedAt
         case firstPaired
         case lastConnected
         case autoConnectSuspended
@@ -351,6 +377,8 @@ struct PairedPhoneRecord: Codable, Identifiable, Equatable, Hashable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
         displayName = try container.decode(String.self, forKey: .displayName)
+        phoneName = try container.decodeIfPresent(String.self, forKey: .phoneName)
+        customName = try container.decodeIfPresent(String.self, forKey: .customName)
         lastAddress = try container.decode(String.self, forKey: .lastAddress)
         usbSerial = try container.decodeIfPresent(String.self, forKey: .usbSerial)
             ?? (Self.isWirelessADBAddress(lastAddress) ? nil : lastAddress)
@@ -371,6 +399,8 @@ struct PairedPhoneRecord: Codable, Identifiable, Equatable, Hashable {
         wifiMACAddress = Self.normalizedMACAddress(
             try container.decodeIfPresent(String.self, forKey: .wifiMACAddress)
         )
+        offersEncryptedWiFi = try container.decodeIfPresent(Bool.self, forKey: .offersEncryptedWiFi)
+        encryptedWiFiRefusedAt = try container.decodeIfPresent(Date.self, forKey: .encryptedWiFiRefusedAt)
         autoConnectSuspended = try container.decodeIfPresent(Bool.self, forKey: .autoConnectSuspended) ?? false
     }
 

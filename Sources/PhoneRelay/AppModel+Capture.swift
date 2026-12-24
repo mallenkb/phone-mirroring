@@ -139,7 +139,6 @@ extension AppModel {
     // MARK: - Capture cues
 
     enum CaptureCueKind: Equatable {
-        case screenshot
         case recordingStarted
         case recordingSaving
         case recordingStopped
@@ -151,7 +150,6 @@ extension AppModel {
 
         var title: String {
             switch kind {
-            case .screenshot: return "Screenshot copied"
             case .recordingStarted: return "Recording started"
             case .recordingSaving: return "Saving recording..."
             case .recordingStopped: return "Recording saved"
@@ -160,7 +158,6 @@ extension AppModel {
 
         var symbolName: String {
             switch kind {
-            case .screenshot: return "camera.fill"
             case .recordingStarted: return "record.circle.fill"
             case .recordingSaving: return "arrow.triangle.2.circlepath"
             case .recordingStopped: return "checkmark.circle.fill"
@@ -174,7 +171,17 @@ extension AppModel {
 
     private func presentCaptureCue(_ kind: CaptureCueKind) {
         captureCue = CaptureCue(kind: kind)
-        if !Logger.isRunningUnderXCTest { playCaptureSound(for: kind) }
+        switch kind {
+        case .recordingStarted: playCaptureSound(.recordingStarted)
+        case .recordingSaving: break
+        case .recordingStopped: playCaptureSound(.recordingStopped)
+        }
+    }
+
+    private enum CaptureSound {
+        case shutter
+        case recordingStarted
+        case recordingStopped
     }
 
     /// Plays a distinct cue per capture action: the real macOS shutter for
@@ -184,13 +191,12 @@ extension AppModel {
     /// so we load them by file path, then fall back to named system sounds, then
     /// a beep. `retainedCaptureSound` keeps the player alive until playback
     /// finishes (a local NSSound would be deallocated immediately).
-    private func playCaptureSound(for kind: CaptureCueKind) {
+    private func playCaptureSound(_ sound: CaptureSound) {
+        guard !Logger.isRunningUnderXCTest else { return }
         let fileCandidates: [String]
         let namedFallbacks: [String]
-        switch kind {
-        case .recordingSaving:
-            return
-        case .screenshot:
+        switch sound {
+        case .shutter:
             fileCandidates = ["Grab.aif", "Shutter.aif"]   // real screenshot shutter
             namedFallbacks = ["Tink", "Pop"]
         case .recordingStarted:
@@ -232,7 +238,9 @@ extension AppModel {
     func takeScreenshot() {
         let serial = selectedDevice.adbSerial
         let outputDirectory = screenshotOutputDirectory()
-        presentCaptureCue(.screenshot)
+        // Only the shutter plays now. The preview says what happened once the
+        // capture has really been saved and copied.
+        playCaptureSound(.shutter)
         Task {
             let result = await Task.detached { () -> Result<URL, MediaCaptureService.ScreenshotError> in
                 let didAccess = outputDirectory?.startAccessingSecurityScopedResource() ?? false
@@ -248,7 +256,8 @@ extension AppModel {
             case .success(let url):
                 Logger.log("Saved screenshot: \(url.path)")
                 self.lastCaptureURL = url
-                self.copyScreenshotToClipboard(at: url)
+                let wasCopied = self.copyScreenshotToClipboard(at: url)
+                self.showScreenshotPreview(url, wasCopied: wasCopied)
             case .failure(.adbMissing):
                 self.reportError("Screenshot failed", "adb wasn’t found. Install Android platform-tools and try again.")
             case .failure(.emptyOutput):
@@ -289,6 +298,26 @@ extension AppModel {
         }
         Logger.log("Copied screenshot to clipboard: \(url.lastPathComponent)")
         return true
+    }
+
+    private func showScreenshotPreview(_ url: URL, wasCopied: Bool) {
+        ScreenshotPreviewController.shared.show(
+            url: url,
+            title: wasCopied ? "Screenshot copied" : "Screenshot saved",
+            beside: mirrorSession?.window,
+            onDelete: { [weak self] in self?.deleteCapture(url) }
+        )
+    }
+
+    /// Moves a capture to the Trash, where the user can still get it back.
+    func deleteCapture(_ url: URL) {
+        do {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            if lastCaptureURL == url { lastCaptureURL = nil }
+        } catch {
+            Logger.log("Deleting capture failed: \(error.localizedDescription)")
+            reportError("Couldn’t delete the screenshot", "It’s still in your screenshots folder.")
+        }
     }
 
     func toggleScreenRecording() {

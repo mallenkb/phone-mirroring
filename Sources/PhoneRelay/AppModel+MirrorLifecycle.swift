@@ -99,6 +99,10 @@ extension AppModel {
         let adb = self.adb
         let generation = mirrorStartGeneration
         let allowLegacyCompatibility = legacyWirelessCompatibilityEnabled
+        let wanted = Self.recordsByMostRecent(pairedPhones).first { record in
+            record.id == selectedID || record.lastAddress == savedTarget
+        }
+        let expected = wanted.map { expectedPhone(for: $0) }
 
         isPairing = true
 
@@ -106,17 +110,20 @@ extension AppModel {
             var target: String?
             var refreshedSavedTarget: String?
             var savedRouteSawNoRouteToHost = false
+            var otherPhoneAddresses: [String] = []
 
             if savedTarget.contains(":") {
                 let result = await Self.connectToRememberedWirelessReadiness(
                     adb: adb,
                     savedAddress: savedTarget,
+                    expected: expected,
                     allowLegacyCompatibility: allowLegacyCompatibility,
                     preflightLocalNetworkAccess: { address in
                         await Self.preflightLocalNetworkAccess(address: address)
                     }
                 )
                 savedRouteSawNoRouteToHost = result.sawNoRouteToHost
+                otherPhoneAddresses = result.otherPhoneAddresses
                 if let connectedAddress = result.connectedAddress {
                     target = connectedAddress
                     if connectedAddress != savedTarget {
@@ -128,6 +135,7 @@ extension AppModel {
 
             guard let self else { return }
             guard self.mirrorStartGeneration == generation else { return }
+            if let wanted { self.forgetAddresses(otherPhoneAddresses, for: wanted.id) }
             if target == nil {
                 let livePhones = await Task.detached {
                     adb.connectableMDNSTargets()
@@ -161,6 +169,7 @@ extension AppModel {
                         adb: adb,
                         savedAddress: refreshedPhone.address,
                         candidateAddresses: [refreshedPhone.address],
+                        expected: expected,
                         allowLegacyCompatibility: allowLegacyCompatibility,
                         restrictDialsToReachableOrStable: true,
                         readinessAttempts: 2,
@@ -177,7 +186,7 @@ extension AppModel {
                         )
                         guard !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
                         self.touchPairedPhone(
-                            id: refreshedPhone.id,
+                            id: record?.id ?? refreshedPhone.id,
                             displayName: deviceName,
                             address: refreshedAddress,
                             usbSerial: record?.resolvedUSBSerial,
@@ -314,6 +323,10 @@ extension AppModel {
             Logger.log("Skipping mirror launch while first-run onboarding is on screen")
             return
         }
+        guard !isPhoneWindowClosed else {
+            Logger.log("Skipping mirror launch while the phone window is closed")
+            return
+        }
         guard !isMirroring, mirrorSession == nil, mirrorLaunchTask == nil else {
             Logger.log("Skipping duplicate mirror launch serial=\(serial ?? "default")")
             return
@@ -388,6 +401,8 @@ extension AppModel {
             if !session.usesHostWindow {
                 self.hideConnectionWindowForNativeMirror()
             }
+            self.showUnplugNoticeOnceSteady(session: session, serial: serial)
+            self.refreshPhoneName(serial: serial)
         }
 
         mirrorLaunchTask?.cancel()
@@ -523,8 +538,20 @@ extension AppModel {
             )
 
             guard let self, !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
-            self.connectionCoordinator.usbWiFiTakeoverTask = nil
+            // The address may have moved to another phone while USB was in use.
+            var isSamePhone = readiness.isReady
             if readiness.isReady {
+                let expected = ExpectedPhone(
+                    serials: [candidate.usbSerial], macAddress: nil,
+                    model: PairedPhoneStore.normalizedDeviceName(candidate.displayName),
+                    otherSerials: [], sharesModel: false
+                )
+                let identity = await Self.identifyPhone(at: candidate.address, expected: expected, adb: adb)
+                guard !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
+                if case .other = identity { isSamePhone = false }
+            }
+            self.connectionCoordinator.usbWiFiTakeoverTask = nil
+            if isSamePhone {
                 DiagnosticsService.shared.capture(
                     takeoverAttempt.isRetry ? .wifiRetrySucceeded : .wifiHandoffSucceeded,
                     properties: DiagnosticsService.shared.propertiesForCompletedAttempt(takeoverAttempt, transport: "wifi")
@@ -1098,6 +1125,7 @@ extension AppModel {
             hideConnectionWindow()
             return
         }
+        guard !isPhoneWindowClosed else { return }
         guard let connectionWindow, !isMirroring, mirrorSession == nil else { return }
         switch Self.connectionWindowPresentation(appIsActive: shouldAssertForegroundPresentation) {
         case .activateAndMakeKey:
@@ -1120,6 +1148,7 @@ extension AppModel {
 
     func showWirelessConnectionDetailsFromSettings() {
         connectionWindowPrefersWirelessDetails = true
+        closedPhoneWindow = nil
         showConnectionWindow(startsQRCodePairing: true)
     }
 
@@ -1128,6 +1157,7 @@ extension AppModel {
             manualADBTarget = host
         }
         connectionWindowPrefersWirelessDetails = true
+        closedPhoneWindow = nil
         showConnectionWindow(startsQRCodePairing: false)
     }
 

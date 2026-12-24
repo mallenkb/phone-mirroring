@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreTransferable
 import Quartz
 import SwiftUI
@@ -76,6 +77,20 @@ final class FileBrowserModel: ObservableObject {
     private let serialProvider: () -> String?
     /// Phone name and how it's connected ("Wi-Fi", "USB"), for the sidebar.
     private let deviceSummaryProvider: () -> (name: String, connection: String?)?
+    /// Names the phone behind an adb serial. One phone has a different serial
+    /// over USB and Wi-Fi, so serials alone can't tell two phones apart.
+    private let phoneIdentityProvider: (String) -> String
+    private var phoneChangeCancellable: AnyCancellable?
+
+    /// The phone the visible list came from. Nothing on a phone may be changed
+    /// or copied from the list while a different phone is connected.
+    struct ListedPhone: Equatable {
+        var identity: String
+        var serial: String
+        var name: String
+    }
+    @Published private(set) var listedPhone: ListedPhone?
+
     private var loadGeneration = 0
     private var placeRequest = 0
     /// Folders already loaded in this window, shown at once on Back,
@@ -102,10 +117,54 @@ final class FileBrowserModel: ObservableObject {
 
     init(
         serialProvider: @escaping () -> String?,
-        deviceSummaryProvider: @escaping () -> (name: String, connection: String?)? = { nil }
+        deviceSummaryProvider: @escaping () -> (name: String, connection: String?)? = { nil },
+        phoneIdentityProvider: @escaping (String) -> String = { $0 },
+        phoneChanges: AnyPublisher<Void, Never>? = nil
     ) {
         self.serialProvider = serialProvider
         self.deviceSummaryProvider = deviceSummaryProvider
+        self.phoneIdentityProvider = phoneIdentityProvider
+        // Delivered a turn later: publishers fire before the value is stored.
+        phoneChangeCancellable = phoneChanges?
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.connectedPhoneMayHaveChanged() }
+    }
+
+    private func connectedPhoneMayHaveChanged() {
+        objectWillChange.send()
+        if listedPhone == nil, isPhoneConnected, !isLoading, !isBusy { refresh() }
+    }
+
+    /// The phone now connected, when the list belongs to a different one.
+    var otherConnectedPhone: ListedPhone? {
+        guard let listedPhone, let serial = serialProvider(), !serial.isEmpty else { return nil }
+        let connected = describePhone(serial: serial)
+        return connected.identity == listedPhone.identity ? nil : connected
+    }
+
+    /// Whether the listed files can be changed, opened or copied right now.
+    var canUseListedFiles: Bool { !isBusy && otherConnectedPhone == nil }
+
+    private func describePhone(serial: String) -> ListedPhone {
+        ListedPhone(
+            identity: phoneIdentityProvider(serial),
+            serial: serial,
+            name: deviceSummary?.name ?? "Android phone"
+        )
+    }
+
+    /// Replaces the list with the connected phone's files. A folder only the
+    /// first phone had would open as an error, so those start at the top.
+    func showConnectedPhone() {
+        guard !isBusy else { return }
+        backStack.removeAll()
+        forwardStack.removeAll()
+        didPrefetchPlaces = false
+        if FileBrowserPlace.all.contains(where: { $0.paths.contains(path) }) {
+            refresh()
+        } else {
+            navigate(to: "/sdcard", recordHistory: false)
+        }
     }
 
     var deviceSummary: (name: String, connection: String?)? { deviceSummaryProvider() }
@@ -213,7 +272,8 @@ final class FileBrowserModel: ObservableObject {
     }
 
     var thumbnailContext: (serial: String, directory: String)? {
-        guard let serial = serialProvider(), !serial.isEmpty else { return nil }
+        guard let serial = serialProvider(), !serial.isEmpty,
+              otherConnectedPhone == nil else { return nil }
         return (serial, path)
     }
 
@@ -237,7 +297,20 @@ final class FileBrowserModel: ObservableObject {
         guard let serial = serialProvider(), !serial.isEmpty else {
             entries = []
             storage = nil
+            listedPhone = nil
             errorMessage = "Connect a phone to browse its files."
+            return nil
+        }
+        return serial
+    }
+
+    /// The serial for anything that acts on the listed files. Checked at the
+    /// moment of each action, because the phone can change while a menu or a
+    /// confirmation is open.
+    private var serialForListedFiles: String? {
+        guard let serial = serialOrExplain else { return nil }
+        if let listedPhone, otherConnectedPhone != nil {
+            errorMessage = "Nothing was changed. These files are on \(listedPhone.name), which isn’t the phone you’re connected to."
             return nil
         }
         return serial
@@ -265,6 +338,7 @@ final class FileBrowserModel: ObservableObject {
         loadGeneration += 1
         let generation = loadGeneration
         let target = path
+        let phone = describePhone(serial: serial)
         Task.detached(priority: .userInitiated) { [weak self] in
             let load = PhoneFileBrowserService.loadFolder(serial: serial, path: target)
             await MainActor.run { [weak self] in
@@ -274,6 +348,8 @@ final class FileBrowserModel: ObservableObject {
                 }
                 guard self.loadGeneration == generation else { return }
                 self.isLoading = false
+                if self.listedPhone?.identity != phone.identity { self.storage = nil }
+                if self.listedPhone != phone { self.listedPhone = phone }
                 if let storage = load.storage { self.storage = storage }
                 switch load.listing {
                 case .success(let result):
@@ -316,7 +392,7 @@ final class FileBrowserModel: ObservableObject {
     }
 
     func open(_ entry: PhoneFileEntry) {
-        guard !isBusy else { return }
+        guard !isBusy, serialForListedFiles != nil else { return }
         guard entry.isNavigable else {
             openFile(entry)
             return
@@ -325,7 +401,7 @@ final class FileBrowserModel: ObservableObject {
     }
 
     func preview(_ entry: PhoneFileEntry) {
-        guard let serial = serialOrExplain, !isBusy else { return }
+        guard let serial = serialForListedFiles, !isBusy else { return }
         let remotePath = PhoneFileBrowserService.joined(path, entry.name)
         beginActivity(title: "Preparing preview", detail: entry.name)
         Task.detached { [weak self] in
@@ -347,7 +423,7 @@ final class FileBrowserModel: ObservableObject {
     /// app. Each open gets a fresh UUID directory so stale copies of a
     /// changed phone file can't shadow the new pull.
     private func openFile(_ entry: PhoneFileEntry) {
-        guard let serial = serialOrExplain else { return }
+        guard let serial = serialForListedFiles else { return }
         let remotePath = PhoneFileBrowserService.joined(path, entry.name)
         beginActivity(title: "Opening from phone", detail: entry.name)
         Task.detached { [weak self] in
@@ -410,7 +486,7 @@ final class FileBrowserModel: ObservableObject {
     /// them in Finder. Stops at the first failure but still reveals whatever
     /// already copied.
     func download(_ entriesToDownload: [PhoneFileEntry]) {
-        guard let serial = serialOrExplain, !isBusy, !entriesToDownload.isEmpty else { return }
+        guard let serial = serialForListedFiles, !isBusy, !entriesToDownload.isEmpty else { return }
         guard let downloads = FileManager.default.urls(
             for: .downloadsDirectory, in: .userDomainMask
         ).first else {
@@ -457,7 +533,7 @@ final class FileBrowserModel: ObservableObject {
     /// Pushes dropped Mac files into the current folder, one at a time.
     func pushFiles(_ urls: [URL]) {
         let fileURLs = urls.filter { $0.isFileURL }
-        guard let serial = serialOrExplain, !fileURLs.isEmpty, !isBusy else { return }
+        guard let serial = serialForListedFiles, !fileURLs.isEmpty, !isBusy else { return }
         pushFiles(fileURLs, serial: serial, destination: path)
     }
 
@@ -502,7 +578,7 @@ final class FileBrowserModel: ObservableObject {
 
     func dragPayload(for entry: PhoneFileEntry) -> PhoneEntryTransfer {
         PhoneEntryTransfer(
-            serial: serialProvider() ?? "",
+            serial: (otherConnectedPhone == nil ? serialProvider() : listedPhone?.serial) ?? "",
             remotePath: PhoneFileBrowserService.joined(path, entry.name),
             isDirectory: entry.isNavigable
         )
@@ -550,7 +626,7 @@ final class FileBrowserModel: ObservableObject {
 
     /// In-window drop of a row onto a folder row: move, or copy with option.
     func relocate(_ transfer: PhoneEntryTransfer, into folder: PhoneFileEntry, copy: Bool) {
-        guard let serial = serialOrExplain, !isBusy else { return }
+        guard let serial = serialForListedFiles, !isBusy else { return }
         guard transfer.serial == serial else {
             errorMessage = "The connected phone changed. Drag the item again."
             return
@@ -588,7 +664,7 @@ final class FileBrowserModel: ObservableObject {
     /// External files dropped directly onto a folder row.
     func pushFiles(_ urls: [URL], intoSubfolder folder: PhoneFileEntry) {
         let fileURLs = urls.filter { $0.isFileURL }
-        guard let serial = serialOrExplain, !fileURLs.isEmpty, !isBusy else { return }
+        guard let serial = serialForListedFiles, !fileURLs.isEmpty, !isBusy else { return }
         let destination = PhoneFileBrowserService.joined(path, folder.name)
         pushFiles(fileURLs, serial: serial, destination: destination)
     }
@@ -600,7 +676,7 @@ final class FileBrowserModel: ObservableObject {
     /// Deletes entries one at a time behind a single activity overlay,
     /// stopping at the first failure, then refreshes once.
     func delete(_ entriesToDelete: [PhoneFileEntry]) {
-        guard let serial = serialOrExplain, !isBusy, !entriesToDelete.isEmpty else { return }
+        guard let serial = serialForListedFiles, !isBusy, !entriesToDelete.isEmpty else { return }
         let directory = path
         let items = entriesToDelete.map { entry in
             (
@@ -642,7 +718,7 @@ final class FileBrowserModel: ObservableObject {
 
     func rename(_ entry: PhoneFileEntry, to newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespaces)
-        guard let serial = serialOrExplain, !isBusy,
+        guard let serial = serialForListedFiles, !isBusy,
               !trimmed.isEmpty, trimmed != entry.name
         else { return }
         let remotePath = PhoneFileBrowserService.joined(path, entry.name)
@@ -664,7 +740,7 @@ final class FileBrowserModel: ObservableObject {
 
     func createFolder(named name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
-        guard let serial = serialOrExplain, !isBusy, !trimmed.isEmpty else { return }
+        guard let serial = serialForListedFiles, !isBusy, !trimmed.isEmpty else { return }
         let parentPath = path
         beginActivity(title: "Creating folder", detail: trimmed)
         Task.detached { [weak self] in
@@ -709,6 +785,12 @@ struct FileBrowserView: View {
             VStack(spacing: 0) {
                 header
                 Divider()
+                if let listed = model.listedPhone, let connected = model.otherConnectedPhone {
+                    OtherPhoneBanner(listedName: listed.name, connectedName: connected.name) {
+                        model.showConnectedPhone()
+                    }
+                    .disabled(model.isBusy)
+                }
                 if let message = model.errorMessage, model.isPhoneConnected {
                     errorBanner(message)
                 }
@@ -741,6 +823,14 @@ struct FileBrowserView: View {
             removeKeyMonitor()
         }
         .onChange(of: model.path) { _ in
+            clearSelection()
+        }
+        .onChange(of: model.listedPhone?.identity) { _ in
+            // A confirmation opened for one phone's files must not carry over
+            // to files with the same names on another.
+            entriesToDelete = nil
+            entryToRename = nil
+            isNamingFolder = false
             clearSelection()
         }
         .onChange(of: model.entriesRevision) { _ in
@@ -827,7 +917,7 @@ struct FileBrowserView: View {
 
             Spacer(minLength: 12)
 
-            if let storage = model.storage, model.isPhoneConnected {
+            if let storage = model.storage, model.isPhoneConnected, model.otherConnectedPhone == nil {
                 storageCard(storage)
                     .padding(10)
             }
@@ -1001,7 +1091,7 @@ struct FileBrowserView: View {
                 } label: {
                     Image(systemName: "folder.badge.plus").frame(width: 26, height: 22)
                 }
-                .disabled(model.isBusy)
+                .disabled(!model.canUseListedFiles)
                 .help("New folder (⇧⌘N)")
 
                 Button {
@@ -1143,7 +1233,7 @@ struct FileBrowserView: View {
             if !selectedEntries.isEmpty {
                 Button("Delete…") { entriesToDelete = selectedEntries }
                     .controlSize(.small)
-                    .disabled(model.isBusy)
+                    .disabled(!model.canUseListedFiles)
                 Button {
                     model.download(selectedEntries)
                 } label: {
@@ -1151,7 +1241,7 @@ struct FileBrowserView: View {
                 }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
-                .disabled(model.isBusy)
+                .disabled(!model.canUseListedFiles)
             } else {
                 if model.hiddenEntryCount > 0 {
                     Button("Show \(model.hiddenEntryCount) hidden \(model.hiddenEntryCount == 1 ? "item" : "items")") {
@@ -1369,7 +1459,8 @@ struct FileBrowserView: View {
             })
             .onDrag { model.dragItemProvider(for: entry) }
             .contextMenu {
-                contextMenuItems(for: entry)
+                Group { contextMenuItems(for: entry) }
+                    .disabled(!model.canUseListedFiles)
             }
         if entry.isNavigable {
             decorated.modifier(FolderDropTargetModifier(entry: entry, onDrop: handleRowDrop))
@@ -1553,7 +1644,8 @@ struct FileBrowserView: View {
                 case 3: isSearchFocused = true; return nil                // ⌘F
                 case 15: model.refresh(); return nil                      // ⌘R
                 case 51:                                                  // ⌘⌫
-                    guard !isTextEditingFirstResponder, !selectedEntries.isEmpty else { return event }
+                    guard !isTextEditingFirstResponder, !selectedEntries.isEmpty,
+                          model.canUseListedFiles else { return event }
                     entriesToDelete = selectedEntries
                     return nil
                 default: break
@@ -1563,6 +1655,7 @@ struct FileBrowserView: View {
                 switch event.keyCode {
                 case 47: model.showHiddenFiles.toggle(); return nil       // ⇧⌘.
                 case 45:                                                  // ⇧⌘N
+                    guard model.canUseListedFiles else { return nil }
                     newFolderText = ""
                     isNamingFolder = true
                     return nil

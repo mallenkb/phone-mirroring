@@ -107,7 +107,7 @@ final class SettingsAboutTabTests: XCTestCase {
         XCTAssertTrue(source.contains("liveRoutes: liveRoutes(for: record)"))
         XCTAssertTrue(rowBody.contains("if let status = liveRoutes.statusLabel { return status }"))
         XCTAssertTrue(rowBody.contains("HStack(alignment: .center, spacing: 14) {\n            TemplateResourceIcon"))
-        XCTAssertTrue(rowBody.contains("VStack(alignment: .leading, spacing: 8) {\n                Text(record.displayName)"))
+        XCTAssertTrue(rowBody.contains("VStack(alignment: .leading, spacing: 8) {\n                PhoneNameField("))
         XCTAssertTrue(rowBody.contains("connectionDetails"))
         XCTAssertFalse(rowBody.contains(".padding(.leading, 42)"))
         XCTAssertTrue(rowBody.contains("private var connectionDetails: some View"))

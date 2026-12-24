@@ -399,6 +399,19 @@ struct ADBController: Sendable {
 
     @Sendable
     nonisolated static func defaultServiceResolver(_ service: DNSService) -> DiscoveredPhone? {
+        switch BonjourResolver.resolve(instance: service.instance, serviceType: service.serviceType) {
+        case .address(let address):
+            return DiscoveredPhone(
+                id: service.instance,
+                address: address,
+                kind: discoveredPhoneKind(forServiceType: service.serviceType),
+                lastSeen: .now
+            )
+        case .noAnswer:
+            return nil
+        case .failed:
+            break
+        }
         let resolved = Tooling.runResult(
             "dns-sd",
             arguments: ["-L", service.instance, service.serviceType, "local"],
@@ -526,7 +539,7 @@ struct ADBController: Sendable {
                 lastSeen: .now
             )
             if let existing = byID[instance] {
-                if existing.kind == .pairable && kind.isConnectable {
+                if kind.preference > existing.kind.preference {
                     byID[instance] = phone
                 }
             } else {
@@ -633,7 +646,7 @@ struct ADBController: Sendable {
         var byID: [String: DiscoveredPhone] = [:]
         for phone in phones {
             if let existing = byID[phone.id] {
-                if existing.kind == .pairable && phone.kind.isConnectable {
+                if phone.kind.preference > existing.kind.preference {
                     byID[phone.id] = phone
                 }
             } else {

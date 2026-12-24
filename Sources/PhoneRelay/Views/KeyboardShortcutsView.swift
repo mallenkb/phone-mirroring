@@ -12,6 +12,7 @@ struct ShortcutReference: Identifiable {
 enum KeyboardShortcutsCatalog {
     static let groups: [(title: String, items: [ShortcutReference])] = [
         ("Mirroring", [
+            ShortcutReference(keys: "⌥⌘P", action: "Show or hide the phone, from any app"),
             ShortcutReference(keys: "⇧⌘M", action: "Start or stop mirroring"),
             ShortcutReference(keys: "⌘R", action: "Scan for Android devices"),
             ShortcutReference(keys: "⌘+", action: "Zoom in"),
@@ -50,6 +51,7 @@ enum KeyboardShortcutsCatalog {
             ShortcutReference(keys: "Click", action: "Tap"),
             ShortcutReference(keys: "Click + drag", action: "Swipe / scroll content"),
             ShortcutReference(keys: "Scroll", action: "Scroll the phone screen"),
+            ShortcutReference(keys: "Right-click", action: "Back"),
             ShortcutReference(keys: "Esc", action: "Back"),
         ]),
     ]

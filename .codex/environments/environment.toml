@@ -5,10 +5,7 @@ name = "phone mirroring"
 [setup]
 script = ""
 
-[setup.darwin]
-script = "./scripts/build_and_run.sh"
-
 [[actions]]
 name = "Run App"
 icon = "run"
-command = "./scripts/build_and_run.sh"
+command = "./scripts/build_and_run.sh --foreground --verify"

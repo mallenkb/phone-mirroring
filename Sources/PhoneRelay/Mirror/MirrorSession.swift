@@ -102,6 +102,7 @@ final class MirrorSession {
 
     var usesHostWindow: Bool { hostWindow != nil }
     var hasPicture: Bool { windowController != nil }
+    var window: NSWindow? { windowController?.window }
 
     func start() async throws {
         guard windowController == nil else { throw SessionError.alreadyRunning }
@@ -506,7 +507,7 @@ final class MirrorSession {
     func forwardKeyEvent(_ event: NSEvent) {
         guard deviceLockState != .locked else { return }
         if event.type == .keyDown,
-           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           Self.shortcutModifiers(of: event) == .command,
            event.charactersIgnoringModifiers?.lowercased() == "l" {
             guard controlChannel != nil, NSApp.isActive else { return }
             recordMirrorActivity()
@@ -520,7 +521,7 @@ final class MirrorSession {
         }
 
         if event.type == .keyDown,
-           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           Self.shortcutModifiers(of: event) == .command,
            Self.isEnterKey(event) {
             controlChannel.sendControlKeyEvent(.enter)
             return
@@ -530,7 +531,7 @@ final class MirrorSession {
         // the focused field. Do not also inject Android Ctrl+V here; fields
         // that honor both mechanisms would insert the same clipboard twice.
         if event.type == .keyDown,
-           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           Self.shortcutModifiers(of: event) == .command,
            event.charactersIgnoringModifiers?.lowercased() == "v" {
             guard model?.clipboardSyncEnabled ?? true else { return }
             clipboardBridge?.pasteToDevice()
@@ -548,15 +549,26 @@ final class MirrorSession {
             return
         }
 
-        guard event.type == .keyDown,
-              !event.isARepeat,
-              event.modifierFlags.intersection(.deviceIndependentFlagsMask).isSubset(of: [.shift]),
-              let text = event.characters,
-              !text.isEmpty else {
-            return
-        }
-
+        guard let text = Self.phoneText(for: event) else { return }
         controlChannel.sendText(text)
+    }
+
+    /// Right-click on the phone's screen: Android's Back.
+    func goBack() {
+        guard deviceLockState != .locked, let controlChannel else { return }
+        recordMirrorActivity()
+        controlChannel.sendKeyEvent(.back)
+    }
+
+    /// Text dropped on the phone goes into the field that has focus there.
+    func pasteDroppedText(_ text: String) {
+        guard deviceLockState != .locked, let controlChannel else { return }
+        recordMirrorActivity()
+        if let clipboardBridge {
+            clipboardBridge.paste(text)
+        } else {
+            controlChannel.sendSetClipboard(text, paste: true)
+        }
     }
 
     // MARK: - Stream lifecycle
@@ -689,6 +701,9 @@ final class MirrorSession {
         if enabled {
             guard clipboardBridge == nil else { return }
             let bridge = ClipboardBridge(channel: controlChannel)
+            bridge.onPrivateItemSkipped = { [weak self] in
+                self?.model?.showPasswordNotSharedNotice()
+            }
             bridge.start()
             clipboardBridge = bridge
         } else {
@@ -843,7 +858,7 @@ final class MirrorSession {
 
     static func isMirrorCommandShortcut(_ event: NSEvent) -> Bool {
         guard event.type == .keyDown,
-              event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+              Self.shortcutModifiers(of: event) == .command,
               let key = event.charactersIgnoringModifiers?.lowercased() else {
             return false
         }
@@ -852,7 +867,7 @@ final class MirrorSession {
 
     static func androidCommandShortcutKey(for event: NSEvent) -> ScrcpyControlChannel.AndroidKey? {
         guard event.type == .keyDown,
-              event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+              Self.shortcutModifiers(of: event) == .command,
               let key = event.charactersIgnoringModifiers?.lowercased() else {
             return nil
         }

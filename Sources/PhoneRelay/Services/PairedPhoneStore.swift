@@ -141,7 +141,7 @@ struct PairedPhoneStore {
         let firstPaired = matchingIndexes
             .map { records[$0].firstPaired }
             .min() ?? now
-        let refreshed = PairedPhoneRecord(
+        var refreshed = PairedPhoneRecord(
             id: id,
             displayName: sanitizedDisplayName,
             lastAddress: Self.preferredLastAddress(
@@ -163,6 +163,16 @@ struct PairedPhoneStore {
             firstPaired: firstPaired,
             lastConnected: now
         )
+        // A different model now holds this entry, so its old names are wrong.
+        let named = matchingIndexes.map { records[$0] }.filter {
+            !Self.isSpecificDeviceName($0.displayName)
+                || !Self.isSpecificDeviceName(sanitizedDisplayName)
+                || Self.normalizedDeviceName($0.displayName) == Self.normalizedDeviceName(sanitizedDisplayName)
+        }.sorted { first, second in first.id == id && second.id != id }
+        refreshed.phoneName = named.compactMap(\.phoneName).first
+        refreshed.customName = named.compactMap(\.customName).first
+        refreshed.offersEncryptedWiFi = matchingIndexes.compactMap { records[$0].offersEncryptedWiFi }.first
+        refreshed.encryptedWiFiRefusedAt = matchingIndexes.compactMap { records[$0].encryptedWiFiRefusedAt }.max()
 
         return records.enumerated().compactMap { index, record in
             guard matchingIndexes.contains(index) else { return record }
@@ -195,7 +205,7 @@ struct PairedPhoneStore {
             .map(Self.sanitizedDisplayName)
             .first(where: Self.isSpecificDeviceName)
         let displayName = specificName ?? Self.sanitizedDisplayName(latest.displayName)
-        return PairedPhoneRecord(
+        var result = PairedPhoneRecord(
             id: latest.id,
             displayName: displayName,
             lastAddress: Self.preferredLastAddress(
@@ -215,6 +225,11 @@ struct PairedPhoneStore {
             lastConnected: max(existing.lastConnected, incoming.lastConnected),
             autoConnectSuspended: latest.autoConnectSuspended
         )
+        result.phoneName = latest.phoneName ?? older.phoneName
+        result.customName = latest.customName ?? older.customName
+        result.offersEncryptedWiFi = latest.offersEncryptedWiFi ?? older.offersEncryptedWiFi
+        result.encryptedWiFiRefusedAt = latest.encryptedWiFiRefusedAt ?? older.encryptedWiFiRefusedAt
+        return result
     }
 
     /// A bare USB serial must never overwrite a remembered wireless

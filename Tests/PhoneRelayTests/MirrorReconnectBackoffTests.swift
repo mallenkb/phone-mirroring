@@ -2459,12 +2459,12 @@ final class MirrorReconnectBackoffTests: XCTestCase {
 
     func testDiscoveredWiFiConnectPersistsWiFiAddressForNextLaunch() throws {
         let source = try SourceTestSupport.appModelImplementation()
-        let start = try XCTUnwrap(source.range(of: "func connectAndMirror(phone: DiscoveredPhone)"))
+        let start = try XCTUnwrap(source.range(of: "func connectAndMirror(phone: DiscoveredPhone"))
         let end = try XCTUnwrap(source.range(of: "func connectAndMirror(record:", range: start.upperBound..<source.endIndex))
         let body = String(source[start.lowerBound..<end.lowerBound])
 
         XCTAssertTrue(body.contains("recordForDiscoveredWiFiRoute("))
-        XCTAssertTrue(body.contains("usbSerial: matchingRecord?.resolvedUSBSerial"))
+        XCTAssertTrue(body.contains("usbSerial: answered.serial ?? matchingRecord?.resolvedUSBSerial"))
         XCTAssertTrue(body.contains("wifiAddress: mirrorAddress"))
     }
 
@@ -2479,6 +2479,7 @@ final class MirrorReconnectBackoffTests: XCTestCase {
         let fake = try FakeADB(script: """
         #!/bin/sh
         echo "$@" >> "$ADB_FAKE_LOG"
+        if [ "$5" = "ro.serialno" ]; then echo "RFCT10ZLTAJ"; exit 0; fi
         if [ "$1" = "-s" ] && [ "$3" = "shell" ] && [ "$4" = "echo" ]; then
           echo "$5"
           exit 0

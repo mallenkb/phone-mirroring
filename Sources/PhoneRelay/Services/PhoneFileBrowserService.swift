@@ -347,16 +347,21 @@ enum PhoneFileBrowserService {
 
     // MARK: - Transfers and mutations
 
+    nonisolated static let nameTakenMessage = "An item with that name already exists."
+
     struct OperationOutcome: Equatable, Sendable {
         var succeeded: Bool
         var message: String
+
+        /// The copy was refused so it wouldn't replace something on the phone.
+        var isNameTaken: Bool { !succeeded && message.contains(nameTakenMessage) }
     }
 
     /// A pre-existing destination may be a file, directory or dangling link.
     /// Don't let a copy replace it or silently merge into it.
     nonisolated private static func destinationGuard(_ path: String) -> String {
         let quoted = shellQuoted(path)
-        return "if [ -e \(quoted) ] || [ -L \(quoted) ]; then echo 'An item with that name already exists.'; exit 1; fi"
+        return "if [ -e \(quoted) ] || [ -L \(quoted) ]; then echo '\(nameTakenMessage)'; exit 1; fi"
     }
 
     /// `adb push` — paths are passed natively to adb (no remote shell), so
@@ -402,7 +407,7 @@ enum PhoneFileBrowserService {
         let commit = """
         \(destinationGuard(destination))
         mv -n \(source) \(shellQuoted(resolvedDirectory + "/")) || exit 1
-        if [ -e \(source) ] || [ -L \(source) ]; then echo 'An item with that name already exists.'; exit 1; fi
+        if [ -e \(source) ] || [ -L \(source) ]; then echo '\(nameTakenMessage)'; exit 1; fi
         """
         let result = Tooling.runResult("adb", arguments: ["-s", serial, "shell", commit], timeout: 30)
         return OperationOutcome(succeeded: result.succeeded, message: oneLine(result.output))

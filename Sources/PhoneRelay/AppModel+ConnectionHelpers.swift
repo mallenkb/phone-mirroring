@@ -162,16 +162,23 @@ extension AppModel {
         var noRouteToHostFailures: Int
         /// Aggregated attribution signature — see `WirelessTargetReadiness`.
         var sawReachableNoRoute: Bool = false
+        /// `ro.serialno` of the phone that answered, when it was checked.
+        var phoneSerial: String?
+        /// Addresses that turned out to belong to a different phone.
+        var otherPhoneAddresses: [String] = []
 
         var sawNoRouteToHost: Bool {
             connectAttempts > 0 && connectAttempts == noRouteToHostFailures
         }
     }
 
+    /// - Parameter expected: the saved phone being reached. An address that
+    ///   answers for another phone is disconnected and the next one is tried.
     nonisolated static func connectToRememberedWirelessReadiness(
         adb: ADBController,
         savedAddress: String,
         candidateAddresses: [String]? = nil,
+        expected: ExpectedPhone? = nil,
         allowLegacyCompatibility: Bool = false,
         restrictDialsToReachableOrStable: Bool = false,
         readinessAttempts: Int = 1,
@@ -190,6 +197,7 @@ extension AppModel {
         var connectAttempts = 0
         var noRouteToHostFailures = 0
         var sawReachableNoRoute = false
+        var otherPhoneAddresses: [String] = []
         var candidates = candidateAddresses ?? reconnectCandidateAddresses(
             for: savedAddress,
             allowLegacyCompatibility: allowLegacyCompatibility
@@ -255,20 +263,37 @@ extension AppModel {
             connectAttempts += readiness.connectAttempts
             noRouteToHostFailures += readiness.noRouteToHostFailures
             sawReachableNoRoute = sawReachableNoRoute || readiness.sawReachableNoRoute
-            if readiness.isReady {
-                return RememberedWirelessConnectResult(
-                    connectedAddress: candidate,
-                    connectAttempts: connectAttempts,
-                    noRouteToHostFailures: noRouteToHostFailures,
-                    sawReachableNoRoute: sawReachableNoRoute
-                )
+            guard readiness.isReady else { continue }
+            var phoneSerial: String?
+            if let expected {
+                switch await identifyPhone(at: candidate, expected: expected, adb: adb) {
+                case .same(let serial):
+                    phoneSerial = serial
+                case .other:
+                    otherPhoneAddresses.append(candidate)
+                    await dropOtherPhone(at: candidate, adb: adb)
+                    continue
+                case .unreadable:
+                    forgetWirelessRouteVerification(candidate)
+                    Logger.log("Phone at \(candidate) stopped answering before it could be checked")
+                    continue
+                }
             }
+            return RememberedWirelessConnectResult(
+                connectedAddress: candidate,
+                connectAttempts: connectAttempts,
+                noRouteToHostFailures: noRouteToHostFailures,
+                sawReachableNoRoute: sawReachableNoRoute,
+                phoneSerial: phoneSerial,
+                otherPhoneAddresses: otherPhoneAddresses
+            )
         }
         return RememberedWirelessConnectResult(
             connectedAddress: nil,
             connectAttempts: connectAttempts,
             noRouteToHostFailures: noRouteToHostFailures,
-            sawReachableNoRoute: sawReachableNoRoute
+            sawReachableNoRoute: sawReachableNoRoute,
+            otherPhoneAddresses: otherPhoneAddresses
         )
     }
 
@@ -513,15 +538,20 @@ extension AppModel {
         for record: PairedPhoneRecord,
         in devices: [AuthorizedADBDevice]
     ) -> AuthorizedADBDevice? {
+        let serials = hardwareSerials(for: record)
         let exactMatches = devices.filter { device in
             device.serial == record.id
                 || device.serial == record.lastAddress
                 || device.serial == record.resolvedUSBSerial
                 || device.serial == record.resolvedWiFiAddress
+                || (!device.isUSB && serials.contains { mdnsInstance(device.serial, matchesSerial: $0) })
         }
         // When the same phone is live on both transports, take the wireless
-        // one: it mirrors immediately with no tcpip handoff round-trip.
-        if let wireless = exactMatches.first(where: { !$0.isUSB }) {
+        // one: it mirrors immediately with no tcpip handoff round-trip. An
+        // encrypted connection wins over port 5555.
+        let wirelessMatches = exactMatches.filter { !$0.isUSB }
+        if let wireless = wirelessMatches.first(where: { !isLegacyWirelessAddress($0.serial) })
+            ?? wirelessMatches.first {
             return wireless
         }
         if let exact = exactMatches.first {
@@ -539,6 +569,7 @@ extension AppModel {
         let normalizedName = PairedPhoneStore.normalizedDeviceName(record.displayName)
         let modelMatches = devices.filter { device in
             PairedPhoneStore.normalizedDeviceName(device.model) == normalizedName
+                && !isKnownOtherPhone(device, thanSerials: serials)
         }
         return modelMatches.first(where: { !$0.isUSB }) ?? modelMatches.first
     }
@@ -577,8 +608,10 @@ extension AppModel {
             return nil
         }
         let normalizedName = PairedPhoneStore.normalizedDeviceName(record.displayName)
+        let serials = hardwareSerials(for: record)
         return devices.first { device in
             device.isUSB && PairedPhoneStore.normalizedDeviceName(device.model) == normalizedName
+                && !isKnownOtherPhone(device, thanSerials: serials)
         }
     }
 
@@ -756,12 +789,12 @@ extension AppModel {
         for record: PairedPhoneRecord,
         in phones: [DiscoveredPhone]
     ) -> DiscoveredPhone? {
-        let serials = identitySerials(for: record)
+        let serials = hardwareSerials(for: record)
         guard !serials.isEmpty else { return nil }
-        return phones.first { phone in
+        return encryptedFirst(phones.filter { phone in
             phone.kind.isConnectable
                 && serials.contains { mdnsInstance(phone.id, matchesSerial: $0) }
-        }
+        })
     }
 
     /// Records the automatic Wi-Fi reconnect may work on. A verified endpoint
@@ -789,23 +822,27 @@ extension AppModel {
         allowSingleCandidateFallback: Bool = true
     ) -> DiscoveredPhone? {
         let connectablePhones = phones.filter { $0.kind.isConnectable }
-        if let exact = connectablePhones.first(where: { $0.id == record.id }) {
-            return exact
-        }
-        if let bySerial = serialMatchedPhone(for: record, in: connectablePhones) {
-            return bySerial
+        let exact = connectablePhones.first { $0.id == record.id }
+        let bySerial = serialMatchedPhone(for: record, in: connectablePhones)
+        if let identified = encryptedFirst([exact, bySerial].compactMap { $0 }) {
+            return identified
         }
         guard let wifiAddress = record.resolvedWiFiAddress else { return nil }
         guard let expectedHost = host(in: wifiAddress) else {
             return nil
         }
-        if let sameHost = connectablePhones.first(where: { host(in: $0.address) == expectedHost }) {
+        if let sameHost = encryptedFirst(connectablePhones.filter({ host(in: $0.address) == expectedHost })) {
             return sameHost
         }
-        guard allowSingleCandidateFallback, connectablePhones.count == 1 else {
+        // A lone phone may stand in for one whose address changed, but not
+        // when the saved phone's serial is known: the announcement carries a
+        // serial too, and it would have matched above.
+        guard allowSingleCandidateFallback, connectablePhones.count == 1,
+              let only = connectablePhones.first,
+              !(only.id.hasPrefix("adb-") && !hardwareSerials(for: record).isEmpty) else {
             return nil
         }
-        return connectablePhones.first
+        return only
     }
 
     nonisolated static func hasRememberedConnectablePhone(

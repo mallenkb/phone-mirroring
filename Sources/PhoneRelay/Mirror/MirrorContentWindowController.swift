@@ -429,6 +429,9 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
         renderView.onPointerEvent = nil
         renderView.onKeyEvent = nil
         renderView.onDropFiles = nil
+        renderView.onDropLink = nil
+        renderView.onDropText = nil
+        renderView.onBack = nil
         rootView.onHoverChange = nil
         rootView.onAppearanceChange = nil
         rootView.removeFromSuperview()
@@ -870,7 +873,7 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
                 }
                 self?.showTransferActivity(activity)
             }
-        chromeBar.onClose = { NSApplication.shared.terminate(nil) }
+        chromeBar.onClose = { [weak model] in model?.closePhoneWindow() }
         chromeBar.onMinimize = { [weak self] in self?.miniaturizeFromChrome() }
         chromeBar.onZoom = { [weak self] in self?.toggleFullScreenFromChrome() }
         chromeBar.chromeHeight = Self.toolbarBarHeight
@@ -902,7 +905,7 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
                 self?.chromeBar.setRecordingActive(isRecording)
             }
         applyDeviceTitle()
-        deviceTitleCancellable = model.$selectedDevice
+        deviceTitleCancellable = model.phoneChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.applyDeviceTitle()
@@ -980,6 +983,15 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
         }
         renderView.onDropFiles = { [weak self] urls in
             self?.model.handleDroppedFiles(urls)
+        }
+        renderView.onDropLink = { [weak self] url in
+            self?.model.openLinkOnPhone(url)
+        }
+        renderView.onDropText = { [weak self] text in
+            self?.session?.pasteDroppedText(text)
+        }
+        renderView.onBack = { [weak self] in
+            self?.session?.goBack()
         }
     }
 
@@ -1069,7 +1081,7 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
         }
 
         guard !activity.isInProgress else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self, weak cueView] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + activity.secondsOnScreen) { [weak self, weak cueView] in
             guard let self, let cueView, self.activeCaptureCueView === cueView else { return }
             self.hideActiveStatusCue()
         }
@@ -1858,7 +1870,7 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
     // MARK: - NSWindowDelegate
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        NSApplication.shared.terminate(nil)
+        model.closePhoneWindow()
         return false
     }
 
@@ -2141,7 +2153,7 @@ private final class MirrorCaptureCueView: NSView {
     }
 
     init(activity: AppModel.TransferActivity) {
-        let tintColor: NSColor = activity.phase == .failed ? .systemYellow : .white
+        let tintColor: NSColor = activity.phase == .failed || activity.phase == .skipped ? .systemYellow : .white
         super.init(frame: .zero)
         setup(
             title: activity.title,

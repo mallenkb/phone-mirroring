@@ -27,6 +27,15 @@ of these on purpose, update this file in the same commit.
    fingerprint change, live TLS discovery goes first and a stale endpoint must
    not consume the first attempt.
 
+   Port 5555 answers before discovery does, so a phone that has offered TLS
+   (`offersEncryptedWiFi`) gets up to one second for its announcement before
+   5555 is used. An absent announcement ends that wait until TLS is seen again,
+   and a refusal (`encryptedWiFiRefusedAt`) puts 5555 first for an hour. A
+   session on TLS is never moved to 5555. `addWiFiBackup` may open 5555 beside
+   TLS only while nothing mirrors, and only below Android 17, which restores
+   Wireless debugging by itself. The menu bar says when a session is not
+   encrypted. The Phone Relay Helper is optional: no path may require it.
+
    Legacy mode exists for Android 10 and vendor-limited devices. It is an
    explicit security tradeoff because ADB authentication does not encrypt the
    port-5555 session. Its listener does not survive a phone reboot, so cable
@@ -97,7 +106,8 @@ of these on purpose, update this file in the same commit.
    routes from another phone cannot produce `USB + Wi-Fi` or resume a manually
    disconnected phone. A lone mDNS candidate may stand in for a changed address
    only when exactly one wireless record is eligible; with multiple records,
-   service ID or host identity must match. User-initiated dialing stays on the
+   service ID or host identity must match. Even alone, it may not stand in for a
+   record whose serial is known (rule 29). User-initiated dialing stays on the
    chooser as an inline row state until the ready mirror replaces it, with no
    intermediate loading screen or disappearing-window gap.
 
@@ -277,3 +287,54 @@ of these on purpose, update this file in the same commit.
     failure: a dropped connection must not mark a good phone. Automatic stays
     on H.264 until `automaticUsesH265OverWiFi` is turned on after real-phone
     comparison.
+
+## Input, files and privacy
+
+23. **Phone Files acts only on the phone its list came from.** Every action
+    that changes, opens or copies a listed file gets its serial from
+    `serialForListedFiles`, which refuses while a different phone is
+    connected. Compare phones by `phoneIdentity`, never by raw serial: one
+    phone has different serials over USB and Wi-Fi.
+
+24. **Nothing marked private leaves the Mac by itself.** `ClipboardBridge`
+    skips items carrying a password manager's marker, both when a session
+    starts and while polling. ⌘V is the user asking, so it still works: it
+    types the text to keep it off the phone's clipboard.
+
+25. **A closed phone window stays closed until the user asks for it.** With
+    "Keep running in the menu bar" on, closing the mirror or connection window
+    stops the mirror and sets `closedPhoneWindow`. While it is set, no
+    automatic path may open a window or start a mirror: not a replugged cable,
+    returning Wi-Fi, system wake, or the app merely becoming active. The Dock
+    icon, Show Phone, ⌥⌘P, a clicked notification and Connect in Settings are
+    the user asking. This replaces quitting, which existed because an app with
+    no window kept popping mirrors over other apps. A phone the user had
+    disconnected before closing stays disconnected on reopen.
+
+26. **Sending a file never replaces one on the phone.** Every upload goes
+    through `PhoneFileBrowserService.push`, which refuses a name that is
+    already taken. Never call `adb push` straight into a user folder.
+
+27. **A phone's visible name is not its identity.** `displayName` on a saved
+    phone is the model, and matching, recovery and duplicate checks compare it.
+    Show `title` instead: the user's name, then the phone's own, then the
+    model. Never write a visible name into `displayName` or
+    `selectedDevice.name`. When a different model takes over a saved entry, the
+    old names are dropped with it. Visible names often contain the owner's
+    name, so the diagnostics bundle must redact them.
+
+28. **Text never sizes the phone window.** The window's size comes from the
+    phone's picture. A label inside it that resists being squeezed makes macOS
+    widen the window, which leaves black bars, and a hidden label still counts.
+    Give labels there a low horizontal compression resistance and let them
+    shrink or truncate.
+
+29. **An address never proves which phone answered.** DHCP addresses and
+    `Android-3.local` names move between phones. Every Wi-Fi connect path calls
+    `identifyPhone` (or `savedPhone(answeringAt:)`) after shell readiness and
+    before it saves or mirrors. A different phone is disconnected, its address
+    is dropped from the record, and the next address is tried. A phone that
+    can't be read is not saved over a known one. `ro.serialno` decides; an
+    out-of-date saved serial is corrected only when both the Wi-Fi hardware
+    address and the model match. An address is never the id of a record whose
+    serial is known.

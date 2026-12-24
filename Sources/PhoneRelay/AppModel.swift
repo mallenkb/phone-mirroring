@@ -464,7 +464,7 @@ final class AppModel: ObservableObject {
     @Published var latestADBStatusText = "Not checked"
     @Published var reconnectAttemptCount = 0
     @Published var captureCue: CaptureCue?
-    @Published private(set) var transferActivity: TransferActivity?
+    @Published var transferActivity: TransferActivity?
     // Setters not private: written from AppModel+Capture.swift (pure-move
     // split); treat as private elsewhere.
     @Published var screenshotFolderPath: String? =
@@ -560,6 +560,18 @@ final class AppModel: ObservableObject {
             )
         }
     }
+    /// Closing the phone window leaves the app in the menu bar instead of
+    /// quitting it.
+    @Published var keepsRunningWhenClosed: Bool =
+        (UserDefaults.standard.object(forKey: "MirrorBehavior.keepsRunningWhenClosed") as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(keepsRunningWhenClosed, forKey: "MirrorBehavior.keepsRunningWhenClosed")
+        }
+    }
+    /// Set from closing the phone window until the user asks for it again.
+    var closedPhoneWindow: ClosedPhoneWindow?
+    /// Cables the user has already been told they can unplug.
+    var unplugNoticeShownSerials: Set<String> = []
     /// Scrcpy-style presentation mode: temporarily enables Android's
     /// `show_touches` developer setting and clears touch indicators when stopped.
     @Published private(set) var presentationModeEnabled = false
@@ -662,114 +674,6 @@ final class AppModel: ObservableObject {
         )
     }
 
-    enum TransferActivityPhase: Equatable {
-        case installing
-        case copying
-        case completed
-        case failed
-    }
-
-    struct TransferActivity: Equatable, Identifiable {
-        let id = UUID()
-        var phase: TransferActivityPhase
-        var title: String
-        var detail: String
-
-        var isInProgress: Bool {
-            phase == .installing || phase == .copying
-        }
-
-        var symbolName: String {
-            switch phase {
-            case .installing: return "square.and.arrow.down.fill"
-            case .copying: return "arrow.down.doc.fill"
-            case .completed: return "checkmark.circle.fill"
-            case .failed: return "exclamationmark.triangle.fill"
-            }
-        }
-    }
-
-    /// Handles files dropped onto the mirror: `.apk`s are installed, everything
-    /// else is pushed to the phone's Download folder.
-    func handleDroppedFiles(_ urls: [URL]) {
-        let fileURLs = urls.filter { $0.isFileURL }
-        guard !fileURLs.isEmpty else { return }
-        guard dragAndDropFileTransferEnabled else {
-            reportError("File transfer disabled", "Turn on drag-and-drop file transfer in Settings to send files to the phone.")
-            return
-        }
-        guard let serial = selectedDevice.adbSerial else {
-            reportError("Can’t send files", "Connect a device before dropping files onto the mirror.")
-            return
-        }
-        Task { [weak self] in
-            var installed = 0
-            var pushed = 0
-            var failure: String?
-            for (index, url) in fileURLs.enumerated() where failure == nil {
-                let isAPK = url.pathExtension.lowercased() == "apk"
-                self?.transferActivity = Self.transferActivity(
-                    for: url,
-                    isAPK: isAPK,
-                    index: index,
-                    total: fileURLs.count
-                )
-                let args = Self.adbDeviceArguments(serial: serial) + (
-                    isAPK
-                        ? ["install", "-r", url.path]
-                        : ["push", url.path, "/sdcard/Download/"]
-                )
-                let result = await Task.detached {
-                    Tooling.runResult("adb", arguments: args, timeout: 300)
-                }.value
-                let ok = isAPK
-                    ? result.output.localizedCaseInsensitiveContains("success")
-                    : result.succeeded
-                if ok {
-                    if isAPK { installed += 1 } else { pushed += 1 }
-                } else {
-                    failure = Self.oneLine(result.output)
-                }
-            }
-            guard let self else { return }
-            if let failure {
-                self.transferActivity = TransferActivity(
-                    phase: .failed,
-                    title: "Transfer failed",
-                    detail: failure
-                )
-                self.reportError("Transfer failed", "Couldn’t send a file to the phone: \(failure)")
-            } else {
-                var parts: [String] = []
-                if installed > 0 { parts.append("Installed \(installed) app\(installed == 1 ? "" : "s")") }
-                if pushed > 0 { parts.append("Copied \(pushed) file\(pushed == 1 ? "" : "s") to Download") }
-                let summary = parts.joined(separator: " · ")
-                self.transferActivity = TransferActivity(
-                    phase: .completed,
-                    title: summary.isEmpty ? "Transfer complete" : summary,
-                    detail: ""
-                )
-                Logger.log("Dropped files: \(summary)")
-                self.notify(title: "Sent to phone", body: summary)
-            }
-        }
-    }
-
-    private nonisolated static func transferActivity(
-        for url: URL,
-        isAPK: Bool,
-        index: Int,
-        total: Int
-    ) -> TransferActivity {
-        let fileName = url.lastPathComponent
-        let detail = total <= 1 ? fileName : "\(index + 1) of \(total) · \(fileName)"
-        return TransferActivity(
-            phase: isAPK ? .installing : .copying,
-            title: isAPK ? "Installing APK" : "Copying file",
-            detail: detail
-        )
-    }
-
     func dismissError() {
         activeError = nil
     }
@@ -819,7 +723,7 @@ final class AppModel: ObservableObject {
         let serials = (pairedPhones.flatMap {
             [$0.id, $0.lastAddress, $0.resolvedUSBSerial ?? "", $0.resolvedWiFiAddress ?? "", $0.wifiMACAddress ?? ""]
         } + [selectedDevice.adbSerial ?? ""]).filter { !$0.isEmpty }
-        let names = (pairedPhones.map(\.displayName) + [selectedDevice.name]).filter { !$0.isEmpty }
+        let names = (pairedPhones.flatMap { [$0.customName, $0.phoneName, $0.displayName].compactMap { $0 } } + [selectedDevice.name]).filter { !$0.isEmpty }
         let info = Bundle.main.infoDictionary
         let version = "Phone Relay \(info?["CFBundleShortVersionString"] ?? "?") (\(info?["CFBundleVersion"] ?? "?"))"
 
@@ -1227,7 +1131,7 @@ final class AppModel: ObservableObject {
            !isSelectedDeviceOnline,
            let liveDevice = latestAuthorizedADBDevices.first {
             return Self.connectionDeviceLabel(
-                name: liveDevice.model,
+                name: phoneTitle(forSerial: liveDevice.serial) ?? liveDevice.model,
                 id: liveDevice.serial,
                 serial: liveDevice.serial,
                 network: liveDevice.isUSB ? "USB debugging" : "Wi-Fi"
@@ -1235,7 +1139,7 @@ final class AppModel: ObservableObject {
         }
 
         return Self.connectionDeviceLabel(
-            name: selectedDevice.name,
+            name: selectedPhoneTitle ?? selectedDevice.name,
             id: selectedDevice.id,
             serial: selectedDevice.adbSerial,
             network: selectedDevice.network
@@ -1243,12 +1147,12 @@ final class AppModel: ObservableObject {
     }
 
     var mirrorWindowDeviceTitle: String {
-        Self.mirrorWindowDeviceTitle(name: selectedDevice.name)
+        Self.mirrorWindowDeviceTitle(name: selectedPhoneTitle ?? selectedDevice.name)
     }
 
     var connectionWindowTitle: String {
         Self.connectionWindowTitle(
-            name: selectedDevice.name,
+            name: selectedPhoneTitle ?? selectedDevice.name,
             isOnline: isSelectedDeviceOnline,
             isMirroring: isMirroring
         )
@@ -1269,11 +1173,11 @@ final class AppModel: ObservableObject {
     }
 
     var mirrorLoadingStatusText: String {
-        Self.mirrorLoadingStatusText(name: selectedDevice.name)
+        Self.mirrorLoadingStatusText(name: selectedPhoneTitle ?? selectedDevice.name)
     }
 
     var mirrorLoadingDeviceTitle: String {
-        Self.mirrorLoadingDeviceTitle(name: selectedDevice.name)
+        Self.mirrorLoadingDeviceTitle(name: selectedPhoneTitle ?? selectedDevice.name)
     }
 
     var connectionHealthSnapshot: ConnectionHealthSnapshot {
@@ -1661,7 +1565,7 @@ final class AppModel: ObservableObject {
             allowSingleCandidateFallback: pairedPhones.filter(Self.isWirelessRecord).count == 1
         ) {
             stopQRCodePairingSession()
-            connectAndMirror(phone: phone)
+            connectAndMirror(phone: phone, for: record)
             return
         }
         if Self.isWirelessRecord(record) {
@@ -1721,7 +1625,7 @@ final class AppModel: ObservableObject {
                 self.transportIntent = .automatic
                 self.isPairing = false
                 self.connectionCoordinator.usbConnectTask = nil
-                self.reportError("USB phone not found", "Connect \(record.displayName) with USB and make sure USB debugging is authorized.")
+                self.reportError("USB phone not found", "Connect \(record.title) with USB and make sure USB debugging is authorized.")
                 return
             }
 
@@ -1731,7 +1635,7 @@ final class AppModel: ObservableObject {
                 self.transportIntent = .automatic
                 self.isPairing = false
                 self.connectionCoordinator.usbConnectTask = nil
-                self.reportError("USB phone not ready", "Phone Relay found \(record.displayName), but adb could not talk to it. Replug the cable and approve USB debugging on the phone.")
+                self.reportError("USB phone not ready", "Phone Relay found \(record.title), but adb could not talk to it. Replug the cable and approve USB debugging on the phone.")
                 return
             }
 
@@ -1826,8 +1730,8 @@ final class AppModel: ObservableObject {
                 self.reportError(
                     "Wi-Fi route not ready",
                     self.legacyWirelessCompatibilityEnabled
-                        ? "Phone Relay found \(record.resolvedWiFiAddress ?? "the saved IP"), but could not connect on port \(Self.legacyADBWirelessPort). Keep USB connected and try Wi-Fi again."
-                        : "Secure Wireless debugging is not available. Turn it on and pair this Mac, or enable legacy compatibility in Settings for an older phone."
+                        ? "Phone Relay could not reach \(record.title) over Wi-Fi. Make sure the phone and this Mac are on the same Wi-Fi, keep the cable in, and try again."
+                        : "\(record.title) isn't offering an encrypted connection. Turn on Wireless debugging and pair this Mac, or allow unencrypted Wi-Fi in Settings."
                 )
                 return
             }
@@ -1949,16 +1853,21 @@ final class AppModel: ObservableObject {
                 // the compatibility setting is currently enabled.
                 for record in wirelessRecords {
                     if Task.isCancelled { return }
-                    guard let savedAddress = record.resolvedWiFiAddress else { continue }
+                    // The saved copy, because a wrong address may have been dropped.
+                    var current = self.pairedPhones.first { $0.id == record.id } ?? record
+                    if round == 0 { current.wifiAddress = record.wifiAddress }
+                    let live = await self.livePhone(
+                        for: current,
+                        allowSingleCandidate: wirelessRecords.count == 1
+                    )
+                    guard live != nil || current.resolvedWiFiAddress != nil else { continue }
                     self.reconnectAttemptCount += 1
-                    let result = await Self.connectToRememberedWirelessReadiness(
-                        adb: adb,
-                        savedAddress: savedAddress,
-                        allowLegacyCompatibility: self.legacyWirelessCompatibilityEnabled,
-                        readinessAttempts: 1,
-                        preflightLocalNetworkAccess: { address in
-                            await Self.preflightLocalNetworkAccess(address: address)
-                        }
+                    let result = await self.dialSavedPhone(
+                        current,
+                        live: live,
+                        authorizedAddress: nil,
+                        includeSavedAddress: true,
+                        attempts: 1
                     )
                     if let connectedAddress = result.connectedAddress {
                         await self.finishManualReconnect(
@@ -1986,20 +1895,17 @@ final class AppModel: ObservableObject {
                         || (phone.kind != .legacyTCPIP && !Self.isLegacyWirelessAddress(phone.address))
                     else { continue }
                     self.reconnectAttemptCount += 1
-                    if await Self.waitForADBWirelessTargetReady(
-                        adb: adb,
-                        address: phone.address,
-                        attempts: 1,
-                        preflightLocalNetworkAccess: { address in
-                            await Self.preflightLocalNetworkAccess(address: address)
-                        },
-                        tcpPortProbe: { address in
-                            await Self.adbTCPPortProbe(address)
-                        }
-                    ) {
+                    let result = await self.dialSavedPhone(
+                        record,
+                        live: phone,
+                        authorizedAddress: nil,
+                        includeSavedAddress: false,
+                        attempts: 1
+                    )
+                    if let connectedAddress = result.connectedAddress {
                         await self.finishManualReconnect(
                             record: record,
-                            connectedAddress: phone.address,
+                            connectedAddress: connectedAddress,
                             generation: generation,
                             startedInline: inlineUntilConnected
                         )
@@ -2077,41 +1983,7 @@ final class AppModel: ObservableObject {
     ) async {
         let adb = self.adb
 
-        // Legacy compatibility remains available for older phones, but secure
-        // Wireless debugging never downgrades automatically when the setting is off.
-        var address = connectedAddress
-        if legacyWirelessCompatibilityEnabled,
-           Self.shouldPromoteToLegacyTCPIP(connectedAddress: connectedAddress) {
-            switch await Self.promoteToLegacyTCPIP(
-                adb: adb,
-                sourceSerial: connectedAddress,
-                preflightLocalNetworkAccess: { address in
-                    await Self.preflightLocalNetworkAccess(address: address)
-                }
-            ) {
-            case .promoted(let promoted):
-                address = promoted
-            case .unavailable:
-                break
-            case .transportLost(let legacyAddress):
-                // adbd restarted mid-promotion, so the TLS transport we just
-                // verified is gone. Retry the 5555 listener before falling
-                // back to the original address (whose mirror launch would
-                // otherwise fail and re-enter recovery).
-                let retry = await Self.connectToRememberedWirelessReadiness(
-                    adb: adb,
-                    savedAddress: legacyAddress,
-                    allowLegacyCompatibility: true,
-                    readinessAttempts: 2,
-                    preflightLocalNetworkAccess: { address in
-                        await Self.preflightLocalNetworkAccess(address: address)
-                    }
-                )
-                if let recoveredAddress = retry.connectedAddress {
-                    address = recoveredAddress
-                }
-            }
-        }
+        let address = await addWiFiBackup(besides: connectedAddress, record: record)
         let deviceName = await Self.connectedDeviceName(adb: adb, serial: address, fallback: record.displayName)
 
         guard !Task.isCancelled, mirrorStartGeneration == generation, !isMirroring else { return }
@@ -2125,7 +1997,7 @@ final class AppModel: ObservableObject {
             id: record.id,
             displayName: deviceName,
             address: address,
-            usbSerial: record.resolvedUSBSerial,
+            usbSerial: (pairedPhones.first { $0.id == record.id } ?? record).resolvedUSBSerial,
             wifiAddress: address
         )
         stopQRCodePairingSession()

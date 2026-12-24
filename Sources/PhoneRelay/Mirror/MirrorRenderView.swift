@@ -44,6 +44,13 @@ final class MirrorRenderView: NSView {
     /// Files dropped onto the mirror — `.apk`s are installed, everything else is
     /// pushed to the phone's Download folder.
     var onDropFiles: (([URL]) -> Void)?
+    /// A web link dropped onto the mirror opens on the phone.
+    var onDropLink: ((URL) -> Void)?
+    /// Text dropped onto the mirror goes into the phone's focused field.
+    var onDropText: ((String) -> Void)?
+    /// Right-click anywhere on the phone's screen.
+    var onBack: (() -> Void)?
+    private var dropOverlay: MirrorDropOverlayView?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -66,31 +73,60 @@ final class MirrorRenderView: NSView {
             "frame": NSNull(),
             "position": NSNull()
         ]
-        registerForDraggedTypes([.fileURL])
+        registerForDraggedTypes(MirrorDrop.pasteboardTypes)
         setupLoadingView()
         setupLockedView()
         applyCornerMask()
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        droppedFileURLs(from: sender).isEmpty ? [] : .copy
+        guard let drop = acceptedDrop(from: sender) else { return [] }
+        showDropOverlay(for: drop)
+        return .copy
     }
 
+    override func draggingExited(_ sender: NSDraggingInfo?) { hideDropOverlay() }
+    override func draggingEnded(_ sender: NSDraggingInfo) { hideDropOverlay() }
+
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        !droppedFileURLs(from: sender).isEmpty
+        acceptedDrop(from: sender) != nil
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        let urls = droppedFileURLs(from: sender)
-        guard !urls.isEmpty else { return false }
-        onDropFiles?(urls)
+        hideDropOverlay()
+        guard let drop = acceptedDrop(from: sender) else { return false }
+        perform(drop)
         return true
     }
 
-    private func droppedFileURLs(from sender: NSDraggingInfo) -> [URL] {
-        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        let objects = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options)
-        return (objects as? [URL]) ?? []
+    func perform(_ drop: MirrorDrop) {
+        switch drop {
+        case .files(let urls): onDropFiles?(urls)
+        case .link(let url): onDropLink?(url)
+        case .text(let text): onDropText?(text)
+        }
+    }
+
+    /// Links and text act on the phone's screen, so a locked phone refuses
+    /// them like any other input. Copying files works either way.
+    private func acceptedDrop(from sender: NSDraggingInfo) -> MirrorDrop? {
+        guard let drop = MirrorDrop(pasteboard: sender.draggingPasteboard) else { return nil }
+        if case .files = drop { return drop }
+        return isShowingDeviceLocked ? nil : drop
+    }
+
+    func showDropOverlay(for drop: MirrorDrop) {
+        hideDropOverlay()
+        guard let overlay = MirrorDropOverlayView(drop: drop, cornerRadius: cornerRadius) else { return }
+        overlay.frame = bounds
+        overlay.autoresizingMask = [.width, .height]
+        addSubview(overlay)
+        dropOverlay = overlay
+    }
+
+    private func hideDropOverlay() {
+        dropOverlay?.removeFromSuperview()
+        dropOverlay = nil
     }
 
     required init?(coder: NSCoder) { nil }
@@ -304,6 +340,11 @@ final class MirrorRenderView: NSView {
     }
     override func mouseDragged(with event: NSEvent) { emit(event, kind: .dragged) }
     override func mouseUp(with event: NSEvent) { emit(event, kind: .up) }
+    override func rightMouseDown(with event: NSEvent) {
+        guard !isShowingDeviceLocked, normalizedPoint(for: event) != nil else { return }
+        window?.makeFirstResponder(self)
+        onBack?()
+    }
     override func mouseMoved(with event: NSEvent) {
         onMouseMoved?(event)
         emit(event, kind: .moved)
@@ -332,7 +373,7 @@ final class MirrorRenderView: NSView {
         onKeyEvent?(event)
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = MirrorSession.shortcutModifiers(of: event)
         if flags.contains(.command) {
             // ⌘V pastes the Mac clipboard into the phone; ⌘L toggles the phone
             // display; editing shortcuts map to Android Ctrl equivalents; let
@@ -426,7 +467,17 @@ final class MirrorLoadingView: NSView {
         didSet {
             let trimmedName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
             progressText.deviceName = trimmedName
+            fitDeviceName()
         }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        fitDeviceName()
+    }
+
+    private func fitDeviceName() {
+        progressText.fitDeviceName(toWidth: bounds.width - 48)
     }
 
     override init(frame frameRect: NSRect) {
@@ -513,6 +564,29 @@ private final class LoadingProgressTextView: NSView {
         }
     }
 
+    private static let largestDeviceFontSize: CGFloat = 42
+    private static let smallestDeviceFontSize: CGFloat = 22
+
+    private static func deviceFont(ofSize size: CGFloat) -> NSFont {
+        .systemFont(ofSize: size, weight: .heavy)
+    }
+
+    /// Shrinks a long phone name to fit, and cuts it off if it's still too long.
+    func fitDeviceName(toWidth width: CGFloat) {
+        guard width > 0 else { return }
+        let fullWidth = (deviceName as NSString).size(
+            withAttributes: [.font: Self.deviceFont(ofSize: Self.largestDeviceFontSize)]
+        ).width + 6
+        let size = max(
+            Self.smallestDeviceFontSize,
+            min(Self.largestDeviceFontSize, (Self.largestDeviceFontSize * width / fullWidth).rounded(.down))
+        )
+        guard baseDeviceLabel.font?.pointSize != size else { return }
+        baseDeviceLabel.font = Self.deviceFont(ofSize: size)
+        fillDeviceLabel.font = Self.deviceFont(ofSize: size)
+        invalidateIntrinsicContentSize()
+    }
+
     var statusText: String {
         get { baseStatusLabel.stringValue }
         set {
@@ -577,11 +651,16 @@ private final class LoadingProgressTextView: NSView {
             label.translatesAutoresizingMaskIntoConstraints = false
         }
         [baseDeviceLabel, fillDeviceLabel].forEach { label in
-            label.font = .systemFont(ofSize: 42, weight: .heavy)
+            label.font = Self.deviceFont(ofSize: Self.largestDeviceFontSize)
             label.alignment = .center
             label.lineBreakMode = .byTruncatingTail
             label.maximumNumberOfLines = 1
             label.translatesAutoresizingMaskIntoConstraints = false
+        }
+        // A label that resists being squeezed makes macOS widen the window to
+        // fit it, which leaves black bars beside the phone, even once hidden.
+        [baseStatusLabel, fillStatusLabel, baseDeviceLabel, fillDeviceLabel].forEach {
+            $0.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
         [baseStatusLabel, baseDeviceLabel].forEach {
             $0.textColor = NSColor.white.withAlphaComponent(0.34)

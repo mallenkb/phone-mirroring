@@ -97,6 +97,7 @@ struct SettingsView: View {
                         onConnect: { transport in model.connect(record: record, transport: transport.modelTransport) },
                         onDisconnect: { model.disconnectFromSettings() },
                         onUpdateWiFiIPAddress: { model.updateWiFiIPAddressFromSettings(for: record) },
+                        onRename: { model.renamePhone(id: record.id, to: $0) },
                         onForget: { model.forgetPairedPhone(id: record.id) }
                     )
                 }
@@ -140,6 +141,17 @@ struct SettingsView: View {
                     isOn: $model.mirrorScreenOffAfterThirtySecondsEnabled,
                     title: "Turn the phone screen off after 30 seconds",
                     subtitle: "If the mirror is idle, the phone's own display goes dark automatically while mirroring keeps working here. Press ⌘L to do it now."
+                )
+            }
+
+            SettingsGroup(title: "Closing the phone") {
+                toggleRow(
+                    icon: "menubar.rectangle",
+                    isOn: $model.keepsRunningWhenClosed,
+                    title: "Keep running in the menu bar",
+                    subtitle: model.keepsRunningWhenClosed
+                        ? "Closing the phone window stops mirroring. Phone Relay stays in the menu bar."
+                        : "Closing the phone window quits Phone Relay."
                 )
             }
 
@@ -547,14 +559,14 @@ struct SettingsView: View {
 
             SettingsGroup(
                 title: "Wi-Fi security",
-                footnote: "Secure Wireless debugging stays encrypted and respects the phone's trusted-network setting."
+                footnote: "Phone Relay uses an encrypted connection whenever the phone offers one. To offer one, turn on Wireless debugging on the phone and pair it with this Mac once."
             ) {
                 toggleRow(
                     icon: "exclamationmark.shield",
                     isOn: $model.legacyWirelessCompatibilityEnabled,
-                    title: "Allow legacy ADB on port 5555",
-                    subtitle: "Enabled by default for manual Wi-Fi IP connections.",
-                    detail: "Legacy ADB may require an authorized key, but its traffic is not TLS encrypted. Turn this off if you use only secure Wireless debugging."
+                    title: "Allow unencrypted Wi-Fi",
+                    subtitle: "Used when the phone has no encrypted connection to offer.",
+                    detail: "Uses port 5555. Others on the same Wi-Fi could read the picture and what you type. The menu bar says when it is in use. If you turn this off, the phone connects over Wi-Fi only while Wireless debugging is on."
                 )
             }
 
@@ -1540,6 +1552,7 @@ private struct PairedPhoneRow: View {
     let onConnect: (SettingsDeviceTransport) -> Void
     let onDisconnect: () -> Void
     let onUpdateWiFiIPAddress: () -> Void
+    let onRename: (String) -> Void
     let onForget: () -> Void
     @State private var showMoreMenu = false
 
@@ -1556,10 +1569,11 @@ private struct PairedPhoneRow: View {
                 .frame(width: 28, height: 28)
 
             VStack(alignment: .leading, spacing: 8) {
-                Text(record.displayName)
-                    .font(.system(size: 15, weight: .semibold))
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                PhoneNameField(
+                    title: record.title,
+                    defaultTitle: record.defaultTitle,
+                    onRename: onRename
+                )
 
                 connectionDetails
             }
@@ -1713,6 +1727,9 @@ private struct PairedPhoneRow: View {
 
     private var connectionDetails: some View {
         Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 8, verticalSpacing: 3) {
+            if record.title != record.displayName {
+                connectionDetailRow("Model", record.displayName)
+            }
             connectionDetailRow("USB", usbAddress ?? "N/A")
             connectionDetailRow("Wi-Fi", wifiAddress ?? "N/A")
         }
@@ -1752,6 +1769,58 @@ private struct PairedPhoneRow: View {
         }
     }
 
+}
+
+/// A phone's name with a rename button. Return or clicking away saves, Escape
+/// cancels, and an empty name goes back to the phone's own.
+private struct PhoneNameField: View {
+    let title: String
+    let defaultTitle: String
+    let onRename: (String) -> Void
+    @State private var draft: String?
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 6) {
+            if draft != nil {
+                TextField(defaultTitle, text: Binding(get: { draft ?? "" }, set: { draft = $0 }))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 13))
+                    .frame(maxWidth: 240)
+                    .focused($isFocused)
+                    .onSubmit(save)
+                    .onExitCommand { draft = nil }
+                    .onChange(of: isFocused) { focused in
+                        if !focused { save() }
+                    }
+                    .onAppear { isFocused = true }
+                    .accessibilityLabel("Phone name")
+            } else {
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(title)
+                Button { draft = title } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Rename")
+                .accessibilityLabel("Rename \(title)")
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+    }
+
+    private func save() {
+        guard let name = draft else { return }
+        draft = nil
+        onRename(name)
+    }
 }
 
 private struct TemplateResourceIcon: View {

@@ -668,7 +668,7 @@ final class ADBDeviceParsingTests: XCTestCase {
         XCTAssertNil(AppModel.normalizedManualADBTarget("192.0.2.44:43123"))
     }
 
-    func testManualADBTargetCandidatesUseOnlyLegacyPort() {
+    func testManualADBTargetCandidatesIgnoreOtherPhonesAndUseTheAnnouncedPort() {
         let discovered = [
             DiscoveredPhone(
                 id: "adb-pixel",
@@ -697,11 +697,11 @@ final class ADBDeviceParsingTests: XCTestCase {
                 discoveredPhones: discovered,
                 pairedPhones: [saved]
             ),
-            ["192.0.2.44:5555"]
+            ["192.0.2.44:43123", "192.0.2.44:5555"]
         )
     }
 
-    func testManualADBTargetCandidatesIgnoreDiscoveredWirelessDebuggingPorts() {
+    func testManualADBTargetCandidatesPreferAnAnnouncedEncryptedPort() {
         let discovered = [
             DiscoveredPhone(
                 id: "adb-pixel",
@@ -717,7 +717,7 @@ final class ADBDeviceParsingTests: XCTestCase {
                 discoveredPhones: discovered,
                 pairedPhones: []
             ),
-            ["192.0.2.44:5555"]
+            ["192.0.2.44:43123", "192.0.2.44:5555"]
         )
     }
 
@@ -807,7 +807,7 @@ final class ADBDeviceParsingTests: XCTestCase {
     }
 
     @MainActor
-    func testManualADBTargetIgnoresDiscoveredSameHostWirelessDebuggingPort() async throws {
+    func testManualADBTargetUsesTheEncryptedPortAnnouncedAtThatAddress() async throws {
         let fake = try installFakeADB(script: """
         #!/bin/sh
         echo "$@" >> "$ADB_FAKE_LOG"
@@ -856,16 +856,17 @@ final class ADBDeviceParsingTests: XCTestCase {
         model.connectManualADBTarget()
 
         let startedAt = Date()
-        while model.activeError == nil,
+        while model.selectedDevice.adbSerial == nil,
               Date().timeIntervalSince(startedAt) < 10 {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
 
-        XCTAssertEqual(model.activeError?.title, AppModel.wifiConnectionNotReadyErrorTitle)
-        XCTAssertNil(model.selectedDevice.adbSerial)
+        XCTAssertNil(model.activeError)
+        XCTAssertEqual(model.selectedDevice.adbSerial, "192.0.2.44:43123")
         let calls = loggedCalls(fake.log)
-        XCTAssertFalse(calls.contains("connect 192.0.2.44:43123"))
-        XCTAssertTrue(calls.contains("connect 192.0.2.44:5555"))
+        XCTAssertTrue(calls.contains("connect 192.0.2.44:43123"))
+        model.stopMirroring()
+        try await Task.sleep(nanoseconds: 500_000_000)
     }
 
     @MainActor
@@ -4072,24 +4073,9 @@ final class ADBDeviceParsingTests: XCTestCase {
         XCTAssertTrue(AppModel.shouldPromoteToLegacyTCPIP(connectedAddress: "192.0.2.44:42111"))
     }
 
-    func testAutomaticReconnectDefersStabilizationForFreshLiveEndpoint() {
-        XCTAssertFalse(AppModel.shouldStabilizeAutomaticWirelessAddress(
-            connectedAddress: "192.0.2.44:42111",
-            hasFreshLiveEndpoint: true
-        ))
-        XCTAssertTrue(AppModel.shouldStabilizeAutomaticWirelessAddress(
-            connectedAddress: "192.0.2.44:42111",
-            hasFreshLiveEndpoint: false
-        ))
-        XCTAssertFalse(AppModel.shouldStabilizeAutomaticWirelessAddress(
-            connectedAddress: "192.0.2.44:5555",
-            hasFreshLiveEndpoint: false
-        ))
-    }
-
     func testDiscoveredWiFiLaunchUsesVerifiedRouteWithoutRediscovery() throws {
         let source = try SourceTestSupport.appModelImplementation()
-        guard let functionRange = source.range(of: "func connectAndMirror(phone: DiscoveredPhone)"),
+        guard let functionRange = source.range(of: "func connectAndMirror(phone: DiscoveredPhone"),
               let nextFunctionRange = source.range(
                 of: "private func completeDiscoveredWiFiConnect",
                 range: functionRange.upperBound..<source.endIndex
@@ -4218,7 +4204,8 @@ final class ADBDeviceParsingTests: XCTestCase {
         XCTAssertTrue(AppModel.isWirelessADBTarget(model.selectedDevice.adbSerial ?? ""))
         XCTAssertEqual(model.selectedDevice.network, "Wi-Fi")
         XCTAssertEqual(model.manualWirelessPairingCode, "")
-        XCTAssertTrue(model.pairedPhones.contains { $0.lastAddress == "192.168.68.67:5555" })
+        // Port 5555 is opened as a backup; the session stays encrypted.
+        XCTAssertTrue(model.pairedPhones.contains { $0.lastAddress == "192.168.68.67:43123" })
         let calls = loggedCalls(fake.log)
         XCTAssertTrue(calls.contains("pair 192.168.68.67:37123 123456"))
         model.stopMirroring()
@@ -4262,6 +4249,7 @@ final class ADBDeviceParsingTests: XCTestCase {
             let fake = try installFakeADB(script: """
             #!/bin/sh
             echo "$@" >> "$ADB_FAKE_LOG"
+            if [ "$5" = "ro.serialno" ]; then echo "RFCT10ZLTAJ"; exit 0; fi
             if [ "$1" = "start-server" ]; then
               exit 0
             fi

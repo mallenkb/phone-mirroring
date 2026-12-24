@@ -198,7 +198,7 @@ struct WindowRegistrationView: NSViewRepresentable {
                     self?.chromeBar.setAlwaysOnTopEnabled(enabled)
                     self?.applyAlwaysOnTop(enabled)
                 }
-            chromeBar.onClose = { NSApplication.shared.terminate(nil) }
+            chromeBar.onClose = { [weak model] in model?.closePhoneWindow() }
             chromeBar.onMinimize = { [weak self, weak parent] in
                 self?.windowWillMiniaturize()
                 parent?.miniaturize(nil)

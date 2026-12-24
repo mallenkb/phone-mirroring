@@ -141,8 +141,22 @@ stop_debugger_parent_if_needed() {
   fi
 }
 
-# Validate the certificate before stopping the app or replacing a working copy.
+# A local debug build may belong to a different team than the project default.
+# Only infer a signing identity when there is exactly one development identity.
+# The shared selector still validates its certificate before we stop the app.
+find_signing_identity_hash() {
+  security find-identity -v -p codesigning | awk '
+    /"Apple Development:.*"[[:space:]]*$/ && length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ {
+      if (hash != "" && hash != $2) ambiguous = 1
+      hash = $2
+    }
+    END { if (!ambiguous && hash != "") print hash }'
+}
+
 source "$ROOT_DIR/scripts/signing_identity.sh"
+if [[ -z "${SIGNING_IDENTITY:-}" && -z "${DEVELOPMENT_TEAM:-}" && "${CI:-}" != true ]]; then
+  SIGNING_IDENTITY="$(find_signing_identity_hash)"
+fi
 select_signing_identity
 
 # Kill old instances only for an intentional launch. A build-only automation

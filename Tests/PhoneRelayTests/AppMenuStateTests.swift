@@ -151,7 +151,7 @@ final class AppMenuStateTests: XCTestCase {
         XCTAssertTrue(terminateBody.contains("window.close()"))
     }
 
-    func testMirrorWindowCloseButtonTerminatesInsteadOfOrphaningSession() throws {
+    func testMirrorWindowCloseButtonEndsTheSessionInsteadOfOrphaningIt() throws {
         let source = try String(
             contentsOfFile: "Sources/PhoneRelay/Mirror/MirrorContentWindowController.swift",
             encoding: .utf8
@@ -162,7 +162,7 @@ final class AppMenuStateTests: XCTestCase {
             to: "func windowWillClose"
         )
 
-        XCTAssertTrue(closeBody.contains("NSApplication.shared.terminate(nil)"))
+        XCTAssertTrue(closeBody.contains("model.closePhoneWindow()"))
         XCTAssertTrue(closeBody.contains("return false"))
     }
 

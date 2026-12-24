@@ -35,6 +35,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
     private var filesWindow: NSWindow?
     private var filesModel: FileBrowserModel?
     private var statusItem: NSStatusItem?
+    private var statusMenuController: StatusMenuController?
+    private var globalShortcut: GlobalShortcut?
     /// Created on first use, after the duplicate-instance check. A stored
     /// `let` built the model (which starts discovery, the device watcher,
     /// reconnect and notification polling) before that check ran, so a
@@ -61,6 +63,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
             return
         }
         launchedInBackground = Self.isBackgroundLaunch(arguments: CommandLine.arguments)
+            || LoginItem.launchedThisProcess
 
         if AppModel.canUseUserNotifications {
             UNUserNotificationCenter.current().delegate = self
@@ -133,8 +136,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
         _ = sparkleUpdaterController
     }
 
-    /// Menu bar extra: quick access to the app, Phone Files, and the Finder
-    /// mount without hunting for a window.
+    /// Menu bar extra: the connection, captures and Phone Files without
+    /// hunting for a window. ⌥⌘P shows or hides the phone from any app.
     private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let image = NSImage(
@@ -146,36 +149,83 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
             item.button?.title = "PR"
         }
 
-        let menu = NSMenu()
-        let open = NSMenuItem(
-            title: "Open Phone Relay",
-            action: #selector(statusItemOpenApp(_:)),
-            keyEquivalent: ""
+        globalShortcut = GlobalShortcut.showOrHidePhone { [weak self] in self?.togglePhone() }
+        let controller = StatusMenuController(
+            state: { [weak self] in self?.statusMenuState ?? Self.emptyStatusMenuState },
+            actions: StatusMenuController.Actions(
+                togglePhone: { [weak self] in self?.togglePhone() },
+                takeScreenshot: { [weak self] in self?.model.takeScreenshot() },
+                toggleRecording: { [weak self] in self?.toggleScreenRecording(nil) },
+                showPhoneFiles: { [weak self] in self?.showPhoneFiles(nil) },
+                toggleOpenAtLogin: { [weak self] in self?.model.toggleOpenAtLogin() },
+                showSettings: { [weak self] in self?.showSettings(nil) },
+                disconnect: { [weak self] in self?.model.disconnectFromSettings() },
+                quit: { NSApp.terminate(nil) }
+            )
         )
-        open.target = self
-        menu.addItem(open)
-        menu.addItem(.separator())
-        let files = NSMenuItem(
-            title: "Phone Files",
-            action: #selector(showPhoneFiles(_:)),
-            keyEquivalent: ""
-        )
-        files.target = self
-        menu.addItem(files)
-        menu.addItem(.separator())
-        let quit = NSMenuItem(
-            title: "Quit Phone Relay",
-            action: #selector(NSApplication.terminate(_:)),
-            keyEquivalent: ""
-        )
-        quit.target = NSApp
-        menu.addItem(quit)
-        item.menu = menu
+        statusMenuController = controller
+        item.menu = controller.menu
         statusItem = item
     }
 
-    @objc private func statusItemOpenApp(_ sender: Any?) {
-        _ = applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+    private static let emptyStatusMenuState = StatusMenuController.State(
+        phoneName: nil, connection: "", isPhoneOnScreen: false, isMirroring: false,
+        isRecording: false, opensAtLogin: false, hasGlobalShortcut: false
+    )
+
+    private var statusMenuState: StatusMenuController.State {
+        StatusMenuController.State(
+            phoneName: model.pairedPhones.isEmpty && !model.hasActiveMirrorSession
+                ? nil : model.mirrorWindowDeviceTitle,
+            connection: model.statusMenuConnectionText,
+            isPhoneOnScreen: isPhoneOnScreen,
+            isMirroring: model.hasActiveMirrorSession,
+            isRecording: model.isRecording,
+            opensAtLogin: LoginItem.isEnabled,
+            hasGlobalShortcut: globalShortcut != nil
+        )
+    }
+
+    /// The mirror, connection or first-run window, never Settings or Files.
+    private var phoneWindow: NSWindow? {
+        if model.isFirstRunOnboardingActive { return firstRunWindow }
+        let others = [settingsWindow, shortcutsWindow, filesWindow].compactMap { $0 }
+        let candidates = NSApp.windows.filter { candidate in
+            candidate.canBecomeMain
+                && !(candidate is MirrorToolbarWindow)
+                && !others.contains(candidate)
+        }
+        return candidates.first(where: \.isVisible) ?? candidates.first(where: \.isMiniaturized)
+    }
+
+    /// False when other windows cover the phone completely, so the shortcut
+    /// brings it forward instead of hiding something nobody can see.
+    private var isPhoneOnScreen: Bool {
+        guard !NSApp.isHidden, let phoneWindow else { return false }
+        return phoneWindow.isVisible
+            && !phoneWindow.isMiniaturized
+            && phoneWindow.occlusionState.contains(.visible)
+    }
+
+    private func togglePhone() {
+        guard !isPhoneOnScreen else {
+            NSApp.hide(nil)
+            return
+        }
+        // Unhiding restores the windows exactly as they were. Picking one here
+        // could surface the connection window over a mirror or onboarding.
+        if NSApp.isHidden, !model.isPhoneWindowClosed {
+            beginUserRequestedForegroundPresentation()
+            NSApp.unhide(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        guard let phoneWindow else {
+            _ = applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+            return
+        }
+        beginUserRequestedForegroundPresentation()
+        bringLaunchWindowToFront(phoneWindow)
     }
 
     // MARK: - Single-instance guard
@@ -302,16 +352,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         guard !isYieldingToExistingInstance else { return true }
+        // Closed to the menu bar: stay, unless the setting was turned off since.
+        if model.isPhoneWindowClosed { return !model.keepsRunningWhenClosed }
         // Stay alive only while a USB↔Wi-Fi handoff or reconnect is mid-flight —
         // the brief windowless gap during a handoff must not quit the app. Once
         // the app is genuinely idle with no window, quit; otherwise it lurks
         // invisibly in the background and keeps throwing up mirror windows on
         // every auto-reconnect ("the app isn't even open but it happens").
+        // Staying in the menu bar avoids that by stopping every reconnect.
         let shouldTerminate = !model.isPerformingMirrorHandoffOrRecovery
+        if shouldTerminate, staysInMenuBarWithoutWindows {
+            model.closePhoneWindowToMenuBar()
+            return false
+        }
         if !shouldTerminate {
             scheduleWindowlessRecoveryTermination()
         }
         return shouldTerminate
+    }
+
+    private var staysInMenuBarWithoutWindows: Bool {
+        model.keepsRunningWhenClosed && !model.isFirstRunOnboardingActive
     }
 
     /// AppKit only asks `applicationShouldTerminateAfterLastWindowClosed` once.
@@ -325,6 +386,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled, let self else { return }
+                if self.model.isPhoneWindowClosed {
+                    self.windowlessRecoveryTerminationTask = nil
+                    return
+                }
 
                 if NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) {
                     self.windowlessRecoveryTerminationTask = nil
@@ -336,10 +401,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
                 guard recoverySettled || recoveryTimedOut else { continue }
 
                 if recoveryTimedOut {
-                    Logger.log("Windowless recovery exceeded 30 seconds; terminating stale app session.")
+                    Logger.log("Windowless recovery exceeded 30 seconds; ending the stale session.")
                 }
                 self.windowlessRecoveryTerminationTask = nil
-                NSApp.terminate(nil)
+                if self.staysInMenuBarWithoutWindows {
+                    self.model.closePhoneWindowToMenuBar()
+                } else {
+                    NSApp.terminate(nil)
+                }
                 return
             }
         }
@@ -360,7 +429,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
             // The launch presentation accomplished its goal — ending it now
             // means the user's next app switch is never fought.
             model.endForegroundLaunchPresentation()
-        } else if !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) {
+        } else if !model.isPhoneWindowClosed,
+                  !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) {
             // Activated with nothing on screen (e.g. a yielding duplicate
             // handed us focus while our window was hidden) — restore it.
             raisePrimaryWindow()
@@ -424,12 +494,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
         }
 
         let primaries = sender.windows.filter(isPrimary)
-        let target = primaries.first(where: { $0.isMiniaturized })
+        let target = closedPhoneWindow
+            ?? primaries.first(where: { $0.isMiniaturized })
             ?? sender.orderedWindows.first(where: { isPrimary($0) && $0.isVisible })
             ?? primaries.first
         guard let target else { return true }
 
         beginUserRequestedForegroundPresentation()
+        model.reopenPhoneWindow()
         bringLaunchWindowToFront(target)
         return false
     }
@@ -589,11 +661,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
             candidate.canBecomeMain && !(candidate is MirrorToolbarWindow)
         }
         let primaries = NSApp.windows.filter(isPrimary)
-        let target = primaries.first(where: { $0.isMiniaturized })
+        let target = closedPhoneWindow
+            ?? primaries.first(where: { $0.isMiniaturized })
             ?? NSApp.orderedWindows.first(where: { isPrimary($0) && $0.isVisible })
             ?? primaries.first
         guard let target else { return }
+        model.reopenPhoneWindow()
         bringLaunchWindowToFront(target)
+    }
+
+    /// The window to bring back after a close, even if Settings is open.
+    private var closedPhoneWindow: NSWindow? {
+        model.isPhoneWindowClosed ? window : nil
     }
 
     /// A user-initiated launch should be assertive: the app card/window comes
@@ -1108,8 +1187,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
             },
             deviceSummaryProvider: { [weak model = self.model] in
                 guard let model else { return nil }
-                return (model.selectedDevice.name, model.selectedDevice.network)
-            }
+                return (model.mirrorWindowDeviceTitle, model.selectedDevice.network)
+            },
+            phoneIdentityProvider: { [weak model = self.model] serial in
+                model?.phoneIdentity(forSerial: serial) ?? serial
+            },
+            phoneChanges: model.phoneChanges
         )
         filesModel = browserModel
         let hostingView = NSHostingView(rootView: FileBrowserView(model: browserModel))

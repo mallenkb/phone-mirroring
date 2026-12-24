@@ -29,6 +29,7 @@ extension AppModel {
                 phones.filter { $0.kind.isConnectable }.map(\.address)
             )
             self.discoveredPhones = phones
+            self.noteEncryptedWiFi(offeredBy: phones)
             // After a manual Disconnect the phone stays visible/online here, but
             // auto-re-mirror is held until the user reconnects (or replugs) — so
             // Disconnect means "stop mirroring", not "stop discovering".
@@ -52,6 +53,7 @@ extension AppModel {
     func resumeDiscoveryAfterManualConnect() {
         // An explicit user route choice owns the connection until it resolves;
         // automatic work must not race it or create a second transport.
+        closedPhoneWindow = nil
         connectionCoordinator.cancelAutomaticReconnect(clearRetryState: false)
         manualDisconnectKnownSerials = nil
         manualDisconnectBaselineSerials = []
@@ -112,6 +114,14 @@ extension AppModel {
     /// keep a dropped saved Wi-Fi route warm.
     func handleManualDisconnectPause(authorized: [AuthorizedADBDevice]) async {
         let currentSerials = Set(authorized.map(\.serial))
+
+        // With the window closed, a cable or returning Wi-Fi is not a request
+        // to mirror. Keep the baseline current so it isn't replayed on reopen.
+        guard !isPhoneWindowClosed else {
+            manualDisconnectKnownSerials = currentSerials
+            manualDisconnectBaselineSerials = currentSerials
+            return
+        }
 
         guard let known = manualDisconnectKnownSerials else {
             // First poll after Disconnect: whatever is online now is the baseline
@@ -365,7 +375,7 @@ extension AppModel {
     }
 
     enum AutomaticWirelessAttemptOutcome {
-        case connected(sessionAddress: String)
+        case connected(sessionAddress: String, phoneSerial: String?)
         case failed(ConnectionCoordinator.AutomaticReconnectFailure)
     }
 
@@ -534,7 +544,7 @@ extension AppModel {
         let candidates = automaticWirelessReconnectRecords
         if candidates.isEmpty { return "no phone that can be found over Wi-Fi" }
         if candidates.allSatisfy({ connectionCoordinator.wirelessListenerMissingRecordIDs.contains($0.id) }) {
-            return "adb over Wi-Fi is off on the phone; plug in once to turn it back on"
+            return "Wi-Fi connections are off on the phone; plug in once to turn them back on"
         }
         return "no phone due for a retry"
     }
@@ -636,10 +646,11 @@ extension AppModel {
                   ) else { return }
 
             switch outcome {
-            case .connected(let sessionAddress):
+            case .connected(let sessionAddress, let phoneSerial):
                 let completed = await completeAutomaticWirelessReconnect(
                     record: record,
                     sessionAddress: sessionAddress,
+                    phoneSerial: phoneSerial,
                     taskGeneration: taskGeneration,
                     attemptGeneration: generation
                 )
@@ -689,7 +700,9 @@ extension AppModel {
                     if activeError?.title != Self.wifiListenerMissingErrorTitle {
                         reportError(
                             Self.wifiListenerMissingErrorTitle,
-                            "\(record.displayName) isn't offering adb over Wi-Fi. Restarting the phone turns that off, and it can only be switched back on over USB. Plug the cable in for a moment — Phone Relay re-enables Wi-Fi and you can unplug again."
+                            record.offersEncryptedWiFi == true
+                                ? "\(record.title) is no longer accepting Wi-Fi connections. This usually happens after the phone restarts. Turn on Wireless debugging on the phone, or plug the cable in for a moment and unplug it again."
+                                : "\(record.title) is no longer accepting Wi-Fi connections. This usually happens after the phone restarts. Plug the cable in for a moment to turn them back on, then unplug it."
                         )
                     }
                 } else if failureCount >= 4 {
@@ -700,13 +713,13 @@ extension AppModel {
                         if activeError?.title != Self.wifiPairingRequiredErrorTitle {
                             reportError(
                                 Self.wifiPairingRequiredErrorTitle,
-                                "\(record.displayName) is only advertising its pairing service. Open Wireless debugging on the phone and pair with QR again, or connect USB once."
+                                "\(record.title) is nearby but needs pairing with this Mac again. Open Wireless debugging on the phone and scan the QR code, or plug the cable in once."
                             )
                         }
                     } else if activeError?.title != Self.wifiConnectionNotReadyErrorTitle {
                         reportError(
                             Self.wifiConnectionNotReadyErrorTitle,
-                            "Phone Relay is still checking for \(record.displayName). Keep the phone awake and on the same Wi-Fi. If it was restarted, plug the cable in for a moment to switch Wi-Fi back on."
+                            "Phone Relay is still checking for \(record.title). Keep the phone awake and on the same Wi-Fi. If it was restarted, plug the cable in for a moment to switch Wi-Fi back on."
                         )
                     }
                 }
@@ -747,128 +760,57 @@ extension AppModel {
                 ? address
                 : nil
         }
-        let discoveredCandidate = Self.rememberedConnectablePhone(
-            for: record,
-            in: discoveredPhones,
-            allowSingleCandidateFallback: allowsSingleLiveCandidate
-        )?.address
-        let discoveredAddress = discoveredCandidate.flatMap { address in
-            legacyWirelessCompatibilityEnabled || !Self.isLegacyWirelessAddress(address)
-                ? address
-                : nil
-        }
-        // A resolved discovery endpoint is immediately dialable. An authorized
-        // service-name row can still fail as an `adb connect` target, so use it
-        // only for the direct shell-ready fast path above and prefer discovery
-        // for any reconnect command that follows.
-        let liveAddress = discoveredAddress ?? authorizedAddress
+        let live = await livePhone(for: record, allowSingleCandidate: allowsSingleLiveCandidate)
+        guard ownsAttempt() else { return .failed(.temporarilyUnavailable) }
         // Only a verified Wi-Fi endpoint is dialable. A record without one is
         // found by serial instead (mDNS above, or the recovery sweep below);
         // its `lastAddress` is a USB serial, never something to `adb connect`.
-        let savedAddress = record.resolvedWiFiAddress
         let currentNetworkFingerprint = WiFiAddressRecovery.currentNetworkFingerprint()
         let networkChanged = connectionCoordinator.preferCurrentNetworkForNextReconnect
             || (record.wifiNetworkFingerprint.flatMap { previous in
                 currentNetworkFingerprint.map { previous != $0 }
             } ?? false)
-        var result: RememberedWirelessConnectResult
-        if let authorizedAddress,
+        // A connection adb already holds is ready now, unless it is the
+        // unencrypted one and the phone is offering an encrypted one.
+        let canUpgrade = live?.kind == .wirelessDebugging
+            && !Self.refusedEncryptedWiFiRecently(record)
+            && (authorizedAddress.map(Self.isLegacyWirelessAddress) ?? false)
+        var result = RememberedWirelessConnectResult(
+            connectedAddress: nil,
+            connectAttempts: 0,
+            noRouteToHostFailures: 0
+        )
+        if let authorizedAddress, !canUpgrade,
            await Self.isADBDeviceShellReady(
                 adb: adb,
                 serial: authorizedAddress,
                 timeout: Self.automaticReconnectLiveShellTimeout
            ) {
-            // The watcher already proved identity and adb now proved shell
-            // readiness. Reconnecting and probing this same live transport
-            // only delays first frame and can destabilize a healthy route.
-            result = RememberedWirelessConnectResult(
-                connectedAddress: authorizedAddress,
-                connectAttempts: 0,
-                noRouteToHostFailures: 0
-            )
-        } else if let liveAddress {
-            // Discovery has already resolved the phone's current endpoint. Dial
-            // that single route first instead of probing stale saved and :5555
-            // candidates before it. Healthy discoveries now reach mirror launch
-            // after one readiness round; saved routes remain the fallback.
-            Logger.log("Automatic reconnect prioritizing fresh live endpoint for \(record.displayName)")
-            result = await Self.connectToRememberedWirelessReadiness(
-                adb: adb,
-                savedAddress: liveAddress,
-                candidateAddresses: [liveAddress],
-                allowLegacyCompatibility: legacyWirelessCompatibilityEnabled,
-                restrictDialsToReachableOrStable: true,
-                readinessAttempts: 2,
-                delayNanoseconds: Self.wirelessHandoffRetryDelayNanoseconds,
-                preflightLocalNetworkAccess: { address in
-                    await Self.preflightLocalNetworkAccess(address: address)
-                },
-                connectTimeout: Self.wirelessHandoffConnectTimeout,
-                shellTimeout: Self.wirelessHandoffShellTimeout
-            )
-
-            if result.connectedAddress == nil, !networkChanged, let savedAddress {
-                let fallbackCandidates = Self.canonicalReconnectCandidateAddresses(
-                    savedAddress: savedAddress,
-                    liveAddress: nil,
-                    allowLegacyCompatibility: legacyWirelessCompatibilityEnabled
-                ).filter { $0 != liveAddress }
-                if !fallbackCandidates.isEmpty {
-                    let fallback = await Self.connectToRememberedWirelessReadiness(
-                        adb: adb,
-                        savedAddress: savedAddress,
-                        candidateAddresses: fallbackCandidates,
-                        allowLegacyCompatibility: legacyWirelessCompatibilityEnabled,
-                        restrictDialsToReachableOrStable: true,
-                        readinessAttempts: 2,
-                        delayNanoseconds: Self.wirelessHandoffRetryDelayNanoseconds,
-                        preflightLocalNetworkAccess: { address in
-                            await Self.preflightLocalNetworkAccess(address: address)
-                        },
-                        connectTimeout: Self.wirelessHandoffConnectTimeout,
-                        shellTimeout: Self.wirelessHandoffShellTimeout
-                    )
-                    result.connectAttempts += fallback.connectAttempts
-                    result.noRouteToHostFailures += fallback.noRouteToHostFailures
-                    result.sawReachableNoRoute = result.sawReachableNoRoute
-                        || fallback.sawReachableNoRoute
-                    result.connectedAddress = fallback.connectedAddress
-                }
+            switch await Self.identifyPhone(
+                at: authorizedAddress, expected: expectedPhone(for: record), adb: adb
+            ) {
+            case .same(let serial):
+                result.connectedAddress = authorizedAddress
+                result.phoneSerial = serial
+                correctSavedSerial(of: record.id, to: serial)
+            case .other:
+                await Self.dropOtherPhone(at: authorizedAddress, adb: adb)
+                forgetAddresses([authorizedAddress], for: record.id)
+            case .unreadable:
+                break
             }
-        } else if networkChanged {
-            Logger.log("Automatic reconnect detected a new network with no live endpoint for \(record.displayName)")
-            result = RememberedWirelessConnectResult(
-                connectedAddress: nil,
-                connectAttempts: 0,
-                noRouteToHostFailures: 0
-            )
-        } else if let savedAddress {
-            let candidates = Self.canonicalReconnectCandidateAddresses(
-                savedAddress: savedAddress,
-                liveAddress: liveAddress,
-                allowLegacyCompatibility: legacyWirelessCompatibilityEnabled
-            )
-            result = await Self.connectToRememberedWirelessReadiness(
-                adb: adb,
-                savedAddress: savedAddress,
-                candidateAddresses: candidates,
-                allowLegacyCompatibility: legacyWirelessCompatibilityEnabled,
-                restrictDialsToReachableOrStable: true,
-                readinessAttempts: 2,
-                delayNanoseconds: Self.wirelessHandoffRetryDelayNanoseconds,
-                preflightLocalNetworkAccess: { address in
-                    await Self.preflightLocalNetworkAccess(address: address)
-                },
-                connectTimeout: Self.wirelessHandoffConnectTimeout,
-                shellTimeout: Self.wirelessHandoffShellTimeout
-            )
-        } else {
-            // No live endpoint and nothing verified to dial: go straight to
-            // the serial-matched recovery below.
-            result = RememberedWirelessConnectResult(
-                connectedAddress: nil,
-                connectAttempts: 0,
-                noRouteToHostFailures: 0
+            guard ownsAttempt() else { return .failed(.temporarilyUnavailable) }
+        }
+        if result.connectedAddress == nil {
+            if networkChanged, live == nil {
+                Logger.log("Automatic reconnect detected a new network with no live endpoint for \(record.displayName)")
+            }
+            let current = pairedPhones.first { $0.id == record.id } ?? record
+            result = await dialSavedPhone(
+                current,
+                live: live,
+                authorizedAddress: authorizedAddress,
+                includeSavedAddress: !networkChanged
             )
         }
         guard ownsAttempt() else { return .failed(.temporarilyUnavailable) }
@@ -885,23 +827,9 @@ extension AppModel {
         guard ownsAttempt() else { return .failed(.temporarilyUnavailable) }
 
         if let connectedAddress = result.connectedAddress {
-            let sessionAddress: String
-            if legacyWirelessCompatibilityEnabled,
-               Self.shouldStabilizeAutomaticWirelessAddress(
-                connectedAddress: connectedAddress,
-                hasFreshLiveEndpoint: liveAddress != nil
-            ) {
-                sessionAddress = await stabilizeAutomaticWirelessAddress(
-                    connectedAddress,
-                    adb: adb
-                )
-            } else {
-                // Fresh discovery or an already-authorized route is ready now.
-                // Do not restart adbd to manufacture :5555 before first frame.
-                sessionAddress = connectedAddress
-            }
-            guard ownsAttempt() else { return .failed(.temporarilyUnavailable) }
-            return .connected(sessionAddress: sessionAddress)
+            // Never restart adbd to manufacture :5555 here. The route that just
+            // answered is the one to use.
+            return .connected(sessionAddress: connectedAddress, phoneSerial: result.phoneSerial)
         }
 
         if result.sawNoRouteToHost && !localNetworkPermissionGrantedForOnboarding {
@@ -928,50 +856,10 @@ extension AppModel {
         return .failed(.temporarilyUnavailable)
     }
 
-    func stabilizeAutomaticWirelessAddress(
-        _ connectedAddress: String,
-        adb: ADBController
-    ) async -> String {
-        guard legacyWirelessCompatibilityEnabled else { return connectedAddress }
-        guard Self.shouldPromoteToLegacyTCPIP(connectedAddress: connectedAddress) else {
-            return connectedAddress
-        }
-        switch await Self.promoteToLegacyTCPIP(
-            adb: adb,
-            sourceSerial: connectedAddress,
-            preflightLocalNetworkAccess: { address in
-                await Self.preflightLocalNetworkAccess(address: address)
-            }
-        ) {
-        case .promoted(let address):
-            return address
-        case .unavailable:
-            return connectedAddress
-        case .transportLost(let legacyAddress):
-            let recovered = await Self.connectToRememberedWirelessReadiness(
-                adb: adb,
-                savedAddress: legacyAddress,
-                allowLegacyCompatibility: true,
-                readinessAttempts: 2,
-                preflightLocalNetworkAccess: { address in
-                    await Self.preflightLocalNetworkAccess(address: address)
-                }
-            )
-            return recovered.connectedAddress ?? connectedAddress
-        }
-    }
-
-    nonisolated static func shouldStabilizeAutomaticWirelessAddress(
-        connectedAddress: String,
-        hasFreshLiveEndpoint: Bool
-    ) -> Bool {
-        !hasFreshLiveEndpoint
-            && shouldPromoteToLegacyTCPIP(connectedAddress: connectedAddress)
-    }
-
     func completeAutomaticWirelessReconnect(
         record: PairedPhoneRecord,
         sessionAddress: String,
+        phoneSerial: String?,
         taskGeneration: Int,
         attemptGeneration: Int
     ) async -> Bool {
@@ -999,7 +887,7 @@ extension AppModel {
             id: record.id,
             displayName: deviceName,
             address: touchAddress,
-            usbSerial: record.resolvedUSBSerial,
+            usbSerial: phoneSerial ?? record.resolvedUSBSerial,
             wifiAddress: addressToPersist
         )
         refreshWiFiIdentityAfterWirelessConnect(recordID: record.id, sessionAddress: sessionAddress)
@@ -1092,7 +980,9 @@ extension AppModel {
         false
     }
 
-    func connectAndMirror(phone: DiscoveredPhone) {
+    /// - Parameter wanted: the saved phone the user picked, if any. A different
+    ///   phone answering is then a failure, not a substitute.
+    func connectAndMirror(phone: DiscoveredPhone, for wanted: PairedPhoneRecord? = nil) {
         guard !explicitDeviceSetupRequired else {
             if transportIntent.requiresWiFi { transportIntent = .automatic }
             return
@@ -1102,7 +992,7 @@ extension AppModel {
         else {
             noteConnectionStall(
                 .wirelessRouteMissing,
-                detail: "Secure Wireless debugging is required. Enable legacy compatibility in Settings only for a phone that cannot use it."
+                detail: "This phone isn't offering an encrypted connection. Turn on Wireless debugging and pair this Mac, or allow unencrypted Wi-Fi in Settings."
             )
             return
         }
@@ -1182,17 +1072,46 @@ extension AppModel {
                 let deviceName = self.latestAuthorizedADBDevices.first(where: {
                     !$0.isUSB && $0.serial == mirrorAddress
                 })?.model ?? label
-                let matchingRecord = Self.recordForDiscoveredWiFiRoute(
+                let likely = wanted ?? Self.recordForDiscoveredWiFiRoute(
                     records: self.pairedPhones,
                     selectedDevice: self.selectedDevice,
                     phone: phone,
                     deviceName: deviceName
                 )
+                let answered = await self.savedPhone(answeringAt: mirrorAddress, likely: likely)
+                guard !Task.isCancelled,
+                      self.mirrorStartGeneration == mirrorGeneration,
+                      self.connectionCoordinator.isCurrentDiscoveredWiFiConnect(connectGeneration)
+                else {
+                    self.completeDiscoveredWiFiConnect(
+                        generation: connectGeneration,
+                        address: address,
+                        resetManualIntent: true
+                    )
+                    return
+                }
+                let matchingRecord = answered.record
+                if let wanted, matchingRecord?.id != wanted.id {
+                    if answered.serial != nil {
+                        await Self.dropOtherPhone(at: mirrorAddress, adb: adb)
+                        self.forgetAddresses([mirrorAddress], for: wanted.id)
+                    }
+                    self.completeDiscoveredWiFiConnect(
+                        generation: connectGeneration,
+                        address: address,
+                        resetManualIntent: false
+                    )
+                    self.reconnectOverWiFi(
+                        preferredRecord: self.pairedPhones.first { $0.id == wanted.id } ?? wanted,
+                        restrictToPreferredRecord: true
+                    )
+                    return
+                }
                 self.touchPairedPhone(
-                    id: matchingRecord?.id ?? phone.id,
+                    id: matchingRecord?.id ?? answered.serial ?? phone.id,
                     displayName: matchingRecord?.displayName ?? deviceName,
                     address: mirrorAddress,
-                    usbSerial: matchingRecord?.resolvedUSBSerial,
+                    usbSerial: answered.serial ?? matchingRecord?.resolvedUSBSerial,
                     wifiAddress: mirrorAddress,
                     wifiMACAddress: matchingRecord?.wifiMACAddress
                 )
@@ -1213,6 +1132,21 @@ extension AppModel {
                 self.noteAutoConnectFailure(for: phone)
                 self.isAutoConnecting = false
                 Logger.log("Auto-connect to \(address) failed readiness check")
+                // The phone may announce an encrypted connection this Mac was
+                // never paired for. Its other addresses can still work.
+                if let wanted, phone.kind == .wirelessDebugging, self.legacyWirelessCompatibilityEnabled {
+                    self.noteEncryptedWiFi(worked: false, for: wanted.id)
+                    self.completeDiscoveredWiFiConnect(
+                        generation: connectGeneration,
+                        address: address,
+                        resetManualIntent: false
+                    )
+                    self.reconnectOverWiFi(
+                        preferredRecord: self.pairedPhones.first { $0.id == wanted.id } ?? wanted,
+                        restrictToPreferredRecord: true
+                    )
+                    return
+                }
                 self.noteConnectionStall(
                     readiness.sawNoRouteToHost ? .localNetworkDenied : .wirelessTargetUnreachable,
                     detail: "\(address) did not answer the adb readiness probe."
@@ -1266,7 +1200,7 @@ extension AppModel {
         guard !candidateAddresses.isEmpty else {
             noteConnectionStall(
                 .wirelessRouteMissing,
-                detail: "This saved phone only has a legacy port 5555 route. Pair with Android Wireless debugging or enable legacy compatibility in Settings."
+                detail: "This phone was only connected without encryption before. Turn on Wireless debugging and pair this Mac, or allow unencrypted Wi-Fi in Settings."
             )
             return
         }
@@ -1277,12 +1211,14 @@ extension AppModel {
 
         let adb = self.adb
         let allowLegacyCompatibility = legacyWirelessCompatibilityEnabled
+        let expected = expectedPhone(for: record)
         Task { [weak self] in
             await adb.ensureServerStarted()
             let result = await Self.connectToRememberedWirelessReadiness(
                 adb: adb,
                 savedAddress: savedAddress,
                 candidateAddresses: candidateAddresses,
+                expected: expected,
                 allowLegacyCompatibility: allowLegacyCompatibility,
                 restrictDialsToReachableOrStable: true,
                 readinessAttempts: 2,
@@ -1292,6 +1228,8 @@ extension AppModel {
             )
 
             guard let self else { return }
+            self.correctSavedSerial(of: record.id, to: result.phoneSerial)
+            self.forgetAddresses(result.otherPhoneAddresses, for: record.id)
             guard !self.explicitDeviceSetupRequired else {
                 self.autoConnectTargetsInFlight.remove(savedAddress)
                 return
@@ -1364,7 +1302,7 @@ extension AppModel {
             id: record.id,
             displayName: deviceName,
             address: connectedAddress,
-            usbSerial: record.resolvedUSBSerial,
+            usbSerial: (pairedPhones.first { $0.id == record.id } ?? record).resolvedUSBSerial,
             wifiAddress: connectedAddress
         )
         self.selectedDevice.adbSerial = connectedAddress
@@ -1401,13 +1339,8 @@ extension AppModel {
         prioritizeCurrentNetwork: Bool = false
     ) async -> String? {
         guard legacyWirelessCompatibilityEnabled else { return nil }
-        // A saved TLS endpoint belongs to Wireless debugging, whose port
-        // changes every session; this sweep only looks for :5555. A record
-        // with no verified endpoint at all is still hunted by MAC and serial.
-        if let savedAddress = record.resolvedWiFiAddress,
-           !Self.isLegacyWirelessAddress(savedAddress) {
-            return nil
-        }
+        // A phone last used over an encrypted connection may still have port
+        // 5555 open at a new address, so it is hunted for like any other.
         let now = Date()
         if Self.shouldThrottleWiFiRecovery(
             lastAttemptAt: wifiAddressRecoveryAttemptedAt[record.id],
@@ -1465,12 +1398,14 @@ extension AppModel {
         let readiness = await Self.connectToRememberedWirelessReadiness(
             adb: adb,
             savedAddress: recovered,
+            expected: expectedPhone(for: record),
             allowLegacyCompatibility: true,
             readinessAttempts: 2,
             preflightLocalNetworkAccess: { address in
                 await Self.preflightLocalNetworkAccess(address: address)
             }
         )
+        correctSavedSerial(of: record.id, to: readiness.phoneSerial)
         return readiness.connectedAddress
     }
 
@@ -1489,6 +1424,17 @@ extension AppModel {
                 .wirelessRouteMissing,
                 detail: "A legacy port 5555 transport is available, but secure Wireless debugging is required unless compatibility is enabled in Settings."
             )
+            return
+        }
+        let likely = device.isUSB ? nil : Self.recordsByMostRecent(pairedPhones).first {
+            Self.rememberedAuthorizedDevice(for: $0, in: [device]) != nil
+        }
+        // adb keeps port 5555 connected between launches. Let the reconnect
+        // loop look for the encrypted connection before settling for it.
+        if shouldLookForEncryptedWiFi(insteadOf: device.serial, for: likely),
+           let likely, automaticWirelessReconnectRecords.contains(where: { $0.id == likely.id }),
+           backgroundServicesEnabled {
+            requestAutomaticReconnect(trigger: .watcher)
             return
         }
         // A transport already present in `adb devices` wins without another
@@ -1595,11 +1541,25 @@ extension AppModel {
             Logger.log("Skipping Wi-Fi auto-connect for \(device.serial): shell readiness was not proven.")
             return
         }
+        let answered = await savedPhone(answeringAt: device.serial, likely: likely)
+        guard canAutoLaunch() else { return }
+        if let record = answered.record, sessionAutoConnectSuspendedRecordIDs.contains(record.id) {
+            Logger.log("Skipping Wi-Fi auto-connect: \(record.displayName) is paused")
+            return
+        }
+        if let likely, likely.id != answered.record?.id {
+            guard answered.serial != nil else {
+                Logger.log("Skipping Wi-Fi auto-connect for \(device.serial): the phone could not be identified.")
+                return
+            }
+            forgetAddresses([device.serial], for: likely.id)
+        }
         select(device: device)
         touchPairedPhone(
-            id: device.serial,
+            id: answered.record?.id ?? answered.serial ?? device.serial,
             displayName: selectedDisplayName(for: device.model),
             address: device.serial,
+            usbSerial: answered.serial ?? answered.record?.resolvedUSBSerial,
             wifiAddress: device.serial
         )
         stopQRCodePairingSession()
@@ -1776,6 +1736,13 @@ extension AppModel {
         } else {
             guardedAddress = address
         }
+        let id = reconcileSavedPhones(
+            id: id,
+            displayName: displayName,
+            serial: usbSerial,
+            wifiAddress: guardedWiFiAddress,
+            macAddress: wifiMACAddress
+        )
         clearExplicitDeviceSetupRequirement()
         resumeAutoConnect(matchingID: id, address: guardedAddress)
         pairedPhones = store.touch(
@@ -2818,7 +2785,7 @@ extension AppModel {
             suspendQRCodePairingForOnboarding()
             return
         }
-        guard !isMirroring, !isRecoveringConnection else { return }
+        guard !isMirroring, !isRecoveringConnection, !isPhoneWindowClosed else { return }
         if qrPairingSession == nil {
             qrPairingSession = .random()
         }
@@ -2830,7 +2797,7 @@ extension AppModel {
             suspendQRCodePairingForOnboarding()
             return
         }
-        guard !isMirroring, !isRecoveringConnection else { return }
+        guard !isMirroring, !isRecoveringConnection, !isPhoneWindowClosed else { return }
         connectionCoordinator.qrPairingTask?.cancel()
         connectionCoordinator.qrPairingTask = nil
         isQRCodePairingWaiting = false
@@ -2992,6 +2959,8 @@ extension AppModel {
             usbSerial: hardwareSerial,
             wifiAddress: phone.address
         )
+        // Pairing is what makes the encrypted connection work.
+        noteEncryptedWiFi(worked: true, for: identity)
         selectedDevice = MirrorDevice(
             id: identity,
             name: displayName,
@@ -3015,7 +2984,6 @@ extension AppModel {
     ) {
         guard legacyWirelessCompatibilityEnabled else { return }
         guard Self.shouldPromoteToLegacyTCPIP(connectedAddress: phone.address) else { return }
-        let adb = self.adb
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard let self, !Task.isCancelled else { return }
@@ -3027,24 +2995,16 @@ extension AppModel {
                 Logger.log("Skipped QR Wi-Fi reconnect route preparation while mirror is active address=\(phone.address)")
                 return
             }
-            guard case .promoted(let legacyAddress) = await Self.promoteToLegacyTCPIP(
-                adb: adb,
-                sourceSerial: phone.address,
-                preflightLocalNetworkAccess: { address in
-                    await Self.preflightLocalNetworkAccess(address: address)
-                }
-            ) else {
-                return
-            }
-            guard !Task.isCancelled else { return }
+            let address = await self.addWiFiBackup(besides: phone.address, record: nil)
+            guard !Task.isCancelled, address != phone.address else { return }
             self.touchPairedPhone(
                 id: hardwareSerial ?? phone.id,
                 displayName: displayName,
-                address: legacyAddress,
+                address: address,
                 usbSerial: hardwareSerial,
-                wifiAddress: legacyAddress
+                wifiAddress: address
             )
-            Logger.log("Prepared QR Wi-Fi reconnect route address=\(legacyAddress)")
+            Logger.log("Prepared a Wi-Fi backup for the paired phone address=\(address)")
         }
     }
 
@@ -3954,13 +3914,44 @@ extension AppModel {
         let wirelessDevice = record.map {
             Self.liveWirelessAuthorizedDevice(for: $0, in: allowedDevices)
         } ?? allowedDevices.first
-        if let wirelessDevice {
-            select(device: wirelessDevice)
+        if let wirelessDevice, !shouldLookForEncryptedWiFi(insteadOf: wirelessDevice.serial, for: record) {
+            guard let record else {
+                select(device: wirelessDevice)
+                prepareManualMirrorLaunch()
+                stopDisconnectRecovery()
+                launchNativeMirror(serial: wirelessDevice.serial)
+                return
+            }
             // The watcher already reports this exact transport as authorized.
-            // A manual click should launch it, not rediscover and reconnect it.
-            prepareManualMirrorLaunch()
-            stopDisconnectRecovery()
-            launchNativeMirror(serial: wirelessDevice.serial)
+            // A manual click should launch it, not rediscover and reconnect it,
+            // once the phone confirms it is the one that was chosen.
+            isPairing = true
+            isManualADBTargetConnecting = true
+            let generation = mirrorStartGeneration
+            connectionCoordinator.wirelessStartTask = Task { [weak self] in
+                guard let self else { return }
+                let answered = await self.savedPhone(answeringAt: wirelessDevice.serial, likely: record)
+                guard !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
+                self.connectionCoordinator.wirelessStartTask = nil
+                self.isPairing = false
+                self.isManualADBTargetConnecting = false
+                guard answered.record?.id == record.id else {
+                    if answered.serial != nil {
+                        await Self.dropOtherPhone(at: wirelessDevice.serial, adb: self.adb)
+                        self.forgetAddresses([wirelessDevice.serial], for: record.id)
+                    }
+                    self.reconnectOverWiFi(
+                        preferredRecord: self.pairedPhones.first { $0.id == record.id } ?? record,
+                        inlineUntilConnected: true,
+                        restrictToPreferredRecord: true
+                    )
+                    return
+                }
+                self.select(device: wirelessDevice)
+                self.prepareManualMirrorLaunch()
+                self.stopDisconnectRecovery()
+                self.launchNativeMirror(serial: wirelessDevice.serial)
+            }
             return
         }
 
@@ -3974,7 +3965,7 @@ extension AppModel {
             Self.rememberedConnectablePhone(for: $0, in: allowedPhones, allowSingleCandidateFallback: pairedPhones.count == 1)
         } ?? allowedPhones.first
         if let phone {
-            connectAndMirror(phone: phone)
+            connectAndMirror(phone: phone, for: record)
             return
         }
 
@@ -4259,39 +4250,15 @@ extension AppModel {
                 transportSerial: connectablePhone.address
             )
             guard !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
-            let pairedPhone: DiscoveredPhone
-            if !self.legacyWirelessCompatibilityEnabled {
-                pairedPhone = connectablePhone
-                self.manualADBTarget = connectablePhone.address
-            } else {
-                let promotion = await Self.promoteToLegacyTCPIP(
-                    adb: adb,
-                    sourceSerial: connectablePhone.address,
-                    preflightLocalNetworkAccess: { address in
-                        await Self.preflightLocalNetworkAccess(address: address)
-                    }
-                )
-                guard !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
-                switch promotion {
-                case .promoted(let legacyAddress):
-                    pairedPhone = DiscoveredPhone(
-                        id: legacyAddress,
-                        address: legacyAddress,
-                        kind: .connectable,
-                        lastSeen: .now
-                    )
-                    self.manualADBTarget = Self.host(in: legacyAddress) ?? legacyAddress
-                case .transportLost(let legacyAddress):
-                    self.failManualWirelessPairing(
-                        "Paired, but Wi-Fi is still starting",
-                        "Pairing succeeded and Phone Relay prepared \(legacyAddress), but Android has not finished restarting wireless debugging. Wait a moment and try Wi-Fi again."
-                    )
-                    return
-                case .unavailable:
-                    pairedPhone = connectablePhone
-                    self.manualADBTarget = connectablePhone.address
-                }
-            }
+            // Older phones switch Wireless debugging off when they leave Wi-Fi,
+            // so port 5555 is opened beside it while nothing is mirroring.
+            let address = await self.addWiFiBackup(besides: connectablePhone.address, record: nil)
+            guard !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
+            var pairedPhone = connectablePhone
+            pairedPhone.address = address
+            self.manualADBTarget = Self.isLegacyWirelessAddress(address)
+                ? Self.host(in: address) ?? address
+                : address
 
             self.connectionCoordinator.reconnectTask = nil
             self.isManualWirelessPairing = false
@@ -4314,10 +4281,13 @@ extension AppModel {
     func connectManualADBTarget() {
         guard !isMirroring, mirrorSession == nil, mirrorLaunchTask == nil,
               !isPairing, !isManualADBTargetConnecting else { return }
-        guard legacyWirelessCompatibilityEnabled else {
+        guard legacyWirelessCompatibilityEnabled || discoveredPhones.contains(where: {
+            $0.kind == .wirelessDebugging
+                && Self.host(in: $0.address) == manualADBTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        }) else {
             reportError(
-                "Legacy Wi-Fi compatibility is off",
-                "An IP-only connection uses unencrypted ADB on port 5555. Enable legacy compatibility in Settings only if this phone cannot use secure Wireless debugging."
+                "Unencrypted Wi-Fi is off",
+                "No phone at this address is offering an encrypted connection. Turn on Wireless debugging on the phone, or allow unencrypted Wi-Fi in Settings."
             )
             return
         }
@@ -4437,7 +4407,7 @@ extension AppModel {
                     self.showConnectionWindow(startsQRCodePairing: false)
                     return
                 }
-                let target = matchedRecord.map { "\($0.displayName) at \(address)" } ?? address
+                let target = matchedRecord.map { "\($0.title) at \(address)" } ?? address
                 self.reportError(
                     Self.wifiConnectionNotReadyErrorTitle,
                     "Phone Relay could not reach \(target). Keep both devices on the same Wi-Fi. Connect this phone by USB, approve USB debugging, and click Connect again so Phone Relay can enable the Wi-Fi connection. Check that the entered IP matches the phone's current Wi-Fi address."
@@ -4451,12 +4421,15 @@ extension AppModel {
                 serial: connectedAddress,
                 fallback: "Android device"
             )
+            // Any phone may answer at a typed address, so save it as itself.
+            let answered = await self.savedPhone(answeringAt: connectedAddress, likely: matchedRecord)
+            let savedID = answered.record?.id ?? answered.serial ?? connectedAddress
             guard !Task.isCancelled, self.mirrorStartGeneration == generation,
                   !self.isMirroring, self.mirrorLaunchTask == nil else { return }
             self.connectionCoordinator.reconnectTask = nil
             self.isPairing = false
             self.selectedDevice = MirrorDevice(
-                id: connectedAddress,
+                id: savedID,
                 name: deviceName,
                 model: "Android",
                 battery: self.selectedDevice.battery,
@@ -4468,9 +4441,10 @@ extension AppModel {
             )
             self.isSelectedDeviceOnline = true
             self.touchPairedPhone(
-                id: connectedAddress,
+                id: savedID,
                 displayName: deviceName,
                 address: connectedAddress,
+                usbSerial: answered.serial ?? answered.record?.resolvedUSBSerial,
                 wifiAddress: connectedAddress
             )
             self.manualADBTarget = Self.host(in: connectedAddress) ?? self.manualADBTarget
@@ -4954,7 +4928,9 @@ extension AppModel {
             }
             let matchingRecord = self.pairedPhones.first {
                 Self.recordMatchesSelectedADBSerial($0, selectedSerial: usbDevice.serial)
-                    || PairedPhoneStore.normalizedDeviceName($0.displayName)
+            } ?? self.pairedPhones.first {
+                Self.hardwareSerials(for: $0).isEmpty
+                    && PairedPhoneStore.normalizedDeviceName($0.displayName)
                         == PairedPhoneStore.normalizedDeviceName(usbDevice.model)
             }
             // A same-cable refresh that learned nothing new ends here, so the
@@ -5070,20 +5046,28 @@ extension AppModel {
                     !$0.isUSB && $0.serial == device.serial
                   }) else { return }
 
-            let currentRecord = self.pairedPhones.first { record in
+            let likely = self.pairedPhones.first { record in
                 record.id == recordID
                     || Self.recordMatchesSelectedDevice(
                         record,
                         selectedDevice: self.selectedDevice
                     )
             }
-            Logger.log("Persisting shell-verified Wi-Fi route \(device.serial) for \(recordID)")
+            let answered = await self.savedPhone(answeringAt: device.serial, likely: likely)
+            guard !Task.isCancelled, self.mirrorStartGeneration == mirrorGeneration,
+                  !self.explicitDeviceSetupRequired else { return }
+            let currentRecord = answered.record
+            // With another phone already saved, an unidentified one is left
+            // alone rather than written over it.
+            if currentRecord == nil, answered.serial == nil, likely != nil { return }
+            let savedID = currentRecord?.id ?? answered.serial ?? recordID
+            Logger.log("Persisting shell-verified Wi-Fi route \(device.serial) for \(savedID)")
             self.touchPairedPhone(
-                id: currentRecord?.id ?? recordID,
+                id: savedID,
                 displayName: currentRecord?.displayName
                     ?? self.selectedDisplayName(for: device.model),
                 address: device.serial,
-                usbSerial: currentRecord?.resolvedUSBSerial,
+                usbSerial: answered.serial ?? currentRecord?.resolvedUSBSerial,
                 wifiAddress: device.serial,
                 wifiMACAddress: currentRecord?.wifiMACAddress
             )
@@ -5139,6 +5123,7 @@ extension AppModel {
     ) {
         let devices = authorizedDevices ?? Self.authorizedADBDevices(in: output)
         latestAuthorizedADBDevices = devices
+        unplugNoticeShownSerials.formIntersection(devices.filter(\.isUSB).map(\.serial))
         latestHasUnauthorizedUSBDevice = Self.hasUnauthorizedUSBDevice(in: output)
         latestADBStatusText = Self.adbStatusText(output: output, authorizedDevices: devices)
     }
@@ -5214,7 +5199,12 @@ extension AppModel {
         discoveredPhones: [DiscoveredPhone],
         pairedPhones: [PairedPhoneRecord]
     ) -> [String] {
-        [normalizedAddress]
+        // The phone at this address may be announcing an encrypted connection.
+        // Only an announcement counts; ports are never guessed.
+        let encrypted = discoveredPhones.filter {
+            $0.kind == .wirelessDebugging && host(in: $0.address) == host(in: normalizedAddress)
+        }.map(\.address)
+        return encrypted + [normalizedAddress]
     }
 
     nonisolated static func manualADBTargetPortScanCandidateAddresses(
