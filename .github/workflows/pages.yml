@@ -19,6 +19,8 @@ concurrency:
 
 jobs:
   deploy:
+    # Pages is optional. Keep manual runs available to diagnose setup errors.
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.has_pages != false
     name: Deploy GitHub Pages
     runs-on: ubuntu-latest
     environment:

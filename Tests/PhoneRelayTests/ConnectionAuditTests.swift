@@ -2,6 +2,22 @@ import Network
 import XCTest
 @testable import PhoneRelay
 
+// Drive callbacks directly without creating or cancelling an unstarted NWBrowser.
+final class StubBonjourBrowser: BonjourBrowsing, @unchecked Sendable {
+    var stateUpdateHandler: (@Sendable (NWBrowser.State) -> Void)?
+    var browseResultsChangedHandler: (@Sendable (Set<NWBrowser.Result>, Set<NWBrowser.Result.Change>) -> Void)?
+    private var onStart: ((StubBonjourBrowser) -> Void)?
+    private(set) var cancelled = false
+
+    init(onStart: @escaping (StubBonjourBrowser) -> Void) { self.onStart = onStart }
+    func start(queue: DispatchQueue) {
+        let callback = onStart
+        onStart = nil
+        callback?(self)
+    }
+    func cancel() { cancelled = true }
+}
+
 final class ConnectionAuditTests: XCTestCase {
     func testSameModelPhonesSurviveAddressSwap() {
         let store = PairedPhoneStore()
@@ -126,10 +142,10 @@ final class ConnectionAuditTests: XCTestCase {
     }
 
     func testFailedBrowserRestartsAndRejectsLateResults() throws {
-        var browsers: [String: NWBrowser] = [:]
+        var browsers: [String: StubBonjourBrowser] = [:]
         var restart: (@Sendable () -> Void)?
         let monitor = BonjourServiceMonitor(
-            launchBrowser: { type, browser, _ in browsers[type] = browser },
+            makeBrowser: { type in StubBonjourBrowser { browsers[type] = $0 } },
             enqueueRestart: { _, work in restart = work }
         )
         let type = "_adb._tcp"
@@ -143,6 +159,7 @@ final class ConnectionAuditTests: XCTestCase {
         XCTAssertNil(monitor.currentServices())
         try XCTUnwrap(restart)()
         let replacement = try XCTUnwrap(browsers[type])
+        XCTAssertTrue(old.cancelled)
         XCTAssertFalse(old === replacement)
         replacement.stateUpdateHandler?(.ready)
         XCTAssertEqual(monitor.currentServices()?.count, 0)

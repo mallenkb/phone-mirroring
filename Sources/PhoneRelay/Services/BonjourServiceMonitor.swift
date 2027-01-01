@@ -10,6 +10,15 @@ enum LocalNetworkAccess: String, Equatable, Sendable {
     case blocked
 }
 
+protocol BonjourBrowsing: AnyObject, Sendable {
+    var stateUpdateHandler: (@Sendable (NWBrowser.State) -> Void)? { get set }
+    var browseResultsChangedHandler: (@Sendable (Set<NWBrowser.Result>, Set<NWBrowser.Result.Change>) -> Void)? { get set }
+    func start(queue: DispatchQueue)
+    func cancel()
+}
+
+extension NWBrowser: BonjourBrowsing {}
+
 /// Persistent Bonjour browsers for the adb service types. Replaces the
 /// spawn-and-kill `dns-sd -B` sweeps: the browsers stay subscribed, so macOS
 /// pushes add/remove events the instant a phone starts or stops advertising,
@@ -39,22 +48,22 @@ final class BonjourServiceMonitor: @unchecked Sendable {
 
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "phonerelay.bonjour-monitor", qos: .utility)
-    private let launchBrowser: (String, NWBrowser, DispatchQueue) -> Void
+    private let makeBrowser: (String) -> any BonjourBrowsing
     private let enqueueRestart: (DispatchQueue, @escaping @Sendable () -> Void) -> Void
 
     init(
-        launchBrowser: @escaping (String, NWBrowser, DispatchQueue) -> Void = { _, browser, queue in
-            browser.start(queue: queue)
+        makeBrowser: @escaping (String) -> any BonjourBrowsing = { type in
+            NWBrowser(for: .bonjour(type: type, domain: nil), using: .tcp)
         },
         enqueueRestart: @escaping (DispatchQueue, @escaping @Sendable () -> Void) -> Void = { queue, restart in
             queue.asyncAfter(deadline: .now() + BonjourServiceMonitor.policyDeniedRestartInterval, execute: restart)
         }
     ) {
-        self.launchBrowser = launchBrowser
+        self.makeBrowser = makeBrowser
         self.enqueueRestart = enqueueRestart
     }
 
-    private var browsers: [String: NWBrowser] = [:]
+    private var browsers: [String: any BonjourBrowsing] = [:]
     private var started = false
     /// Types whose browser is waiting on a Local Network policy denial.
     /// macOS does not always move a denied browser to `.ready` after the user
@@ -181,7 +190,7 @@ final class BonjourServiceMonitor: @unchecked Sendable {
     }
 
     private func startBrowser(type: String) {
-        let browser = NWBrowser(for: .bonjour(type: type, domain: nil), using: .tcp)
+        let browser = makeBrowser(type)
         browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
             guard let browser else { return }
             self?.apply(results: results, forType: type, browser: browser)
@@ -246,7 +255,7 @@ final class BonjourServiceMonitor: @unchecked Sendable {
         lock.lock()
         browsers[type] = browser
         lock.unlock()
-        launchBrowser(type, browser, queue)
+        browser.start(queue: queue)
     }
 
     /// Called with the lock held. Losing the interface preserves a previous
@@ -289,7 +298,7 @@ final class BonjourServiceMonitor: @unchecked Sendable {
         startBrowser(type: type)
     }
 
-    private func apply(results: Set<NWBrowser.Result>, forType type: String, browser: NWBrowser) {
+    private func apply(results: Set<NWBrowser.Result>, forType type: String, browser: any BonjourBrowsing) {
         let names = Set(results.compactMap { result -> String? in
             guard case let .service(name, _, _, _) = result.endpoint else { return nil }
             return name
@@ -297,7 +306,7 @@ final class BonjourServiceMonitor: @unchecked Sendable {
         apply(names: names, forType: type, browser: browser)
     }
 
-    func apply(names: Set<String>, forType type: String, browser: NWBrowser) {
+    func apply(names: Set<String>, forType type: String, browser: any BonjourBrowsing) {
         lock.lock()
         guard browsers[type] === browser else {
             lock.unlock()

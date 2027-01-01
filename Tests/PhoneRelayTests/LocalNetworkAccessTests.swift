@@ -7,10 +7,10 @@ import XCTest
 final class LocalNetworkAccessTests: XCTestCase {
     private final class FakeBrowsers: @unchecked Sendable {
         private let lock = NSLock()
-        private var current: [String: NWBrowser] = [:]
+        private var current: [String: StubBonjourBrowser] = [:]
         private var launches = 0
 
-        func launch(_ type: String, _ browser: NWBrowser) {
+        func launch(_ type: String, _ browser: StubBonjourBrowser) {
             lock.withLock { current[type] = browser; launches += 1 }
         }
         var launchCount: Int { lock.withLock { launches } }
@@ -28,7 +28,7 @@ final class LocalNetworkAccessTests: XCTestCase {
     private func makeMonitor() -> (BonjourServiceMonitor, FakeBrowsers) {
         let browsers = FakeBrowsers()
         let monitor = BonjourServiceMonitor(
-            launchBrowser: { type, browser, _ in browsers.launch(type, browser) },
+            makeBrowser: { type in StubBonjourBrowser { browsers.launch(type, $0) } },
             enqueueRestart: { _, _ in }
         )
         return (monitor, browsers)
