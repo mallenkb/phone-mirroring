@@ -61,7 +61,7 @@ final class MirrorRenderView: NSView {
         layer?.masksToBounds = true
         layer?.addSublayer(sampleBufferDisplayLayer)
         layer?.addSublayer(touchOverlayLayer)
-        sampleBufferDisplayLayer.videoGravity = .resizeAspect
+        sampleBufferDisplayLayer.videoGravity = .resize
         sampleBufferDisplayLayer.backgroundColor = NSColor.black.cgColor
         sampleBufferDisplayLayer.actions = [
             "bounds": NSNull(),
@@ -138,6 +138,7 @@ final class MirrorRenderView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.makeFirstResponder(self)
+        updateVideoLayerFrame()
     }
 
     override func layout() {
@@ -220,10 +221,23 @@ final class MirrorRenderView: NSView {
         touchOverlayLayer.isHidden = locked
     }
 
+    // The window already tracks the stream aspect. Fit a second time only
+    // when fullscreen gives the surface a different aspect from the phone.
+    var fitsFullscreen = false {
+        didSet { updateVideoLayerFrame() }
+    }
+
+    private var renderedVideoRect: CGRect {
+        let frame = Self.videoFrame(for: bounds)
+        return fitsFullscreen ? Self.fittedVideoRect(for: aspect, in: frame) : frame
+    }
+
     func updateVideoLayerFrame() {
+        let frame = Self.videoFrame(for: bounds)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        sampleBufferDisplayLayer.frame = Self.videoFrame(for: bounds)
+        sampleBufferDisplayLayer.videoGravity = fitsFullscreen ? .resizeAspect : .resize
+        sampleBufferDisplayLayer.frame = frame
         touchOverlayLayer.frame = bounds
         CATransaction.commit()
     }
@@ -234,7 +248,7 @@ final class MirrorRenderView: NSView {
         size: ScreenRecordingTouchSize = .max
     ) {
         guard aspect.width > 0, aspect.height > 0, bounds.width > 0, bounds.height > 0 else { return }
-        let renderedFrame = Self.fittedVideoRect(for: aspect, in: Self.videoFrame(for: bounds))
+        let renderedFrame = renderedVideoRect
         guard renderedFrame.width > 0, renderedFrame.height > 0 else { return }
 
         let clampedX = min(1, max(0, normalized.x))
@@ -415,7 +429,7 @@ final class MirrorRenderView: NSView {
     private func normalizedPoint(for event: NSEvent) -> CGPoint? {
         guard aspect.width > 0, aspect.height > 0 else { return nil }
         let local = convert(event.locationInWindow, from: nil)
-        let renderedFrame = Self.fittedVideoRect(for: aspect, in: Self.videoFrame(for: bounds))
+        let renderedFrame = renderedVideoRect
         let nx = (local.x - renderedFrame.minX) / max(renderedFrame.width, 1)
         let ny = 1 - (local.y - renderedFrame.minY) / max(renderedFrame.height, 1)
         guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return nil }

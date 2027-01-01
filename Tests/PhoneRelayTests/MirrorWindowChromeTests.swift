@@ -343,10 +343,18 @@ final class MirrorWindowChromeTests: XCTestCase {
     }
 
     @MainActor
-    func testMirrorRenderLayerUsesCenteredAspectGravityForLiveFrames() {
-        let renderView = MirrorRenderView()
-
-        XCTAssertEqual(renderView.sampleBufferDisplayLayer.videoGravity, .resizeAspect)
+    func testWindowedVideoFillsAllEdgesAndFullscreenFitsTheWholePhone() {
+        let view = MirrorRenderView(frame: CGRect(x: 0, y: 0, width: 400, height: 803))
+        view.setStreamSize(width: 1080, height: 2160)
+        XCTAssertEqual(view.sampleBufferDisplayLayer.videoGravity, .resize)
+        XCTAssertEqual(view.sampleBufferDisplayLayer.frame, view.bounds)
+        view.fitsFullscreen = true
+        XCTAssertEqual(view.sampleBufferDisplayLayer.videoGravity, .resizeAspect)
+        view.setStreamSize(width: 2160, height: 1080)
+        view.frame = CGRect(x: 0, y: 0, width: 803, height: 400)
+        view.fitsFullscreen = false
+        XCTAssertEqual(view.sampleBufferDisplayLayer.videoGravity, .resize)
+        XCTAssertEqual(view.sampleBufferDisplayLayer.frame, view.bounds)
     }
 
     @MainActor

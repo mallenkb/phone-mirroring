@@ -505,6 +505,16 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
         let aspect = CGFloat(width) / CGFloat(height)
         mirrorAspect = aspect
         guard !isInFullscreen else {
+            // The phone may rotate or fold while the Mac is fullscreen.
+            // Restore a window shaped for the new stream on exit.
+            if let previous = normalWindowFrameBeforeFullscreen,
+               abs(previous.width - previous.height * aspect) > 1 {
+                let visible = Self.targetVisibleFrame(for: window, preferWindowScreen: true)
+                let size = Self.initialWrappedShellSize(
+                    for: NSSize(width: Int(width), height: Int(height)), visibleFrame: visible
+                )
+                normalWindowFrameBeforeFullscreen = Self.frame(size: size, centeredOn: previous.center)
+            }
             window.contentAspectRatio = .zero
             return
         }
@@ -1739,6 +1749,7 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
     private func setFullscreenChromeSuppressed(_ suppressed: Bool) {
         guard isInFullscreen != suppressed else { return }
         isInFullscreen = suppressed
+        renderView.fitsFullscreen = suppressed
         rootView.chromeRevealEnabled = !suppressed
 
         if suppressed {
