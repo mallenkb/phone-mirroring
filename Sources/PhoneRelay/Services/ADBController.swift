@@ -92,7 +92,7 @@ struct ADBController: Sendable {
     /// Use this before normal connect/pair flows. A cold start can take a few
     /// seconds, so it must not be interrupted mid-spawn.
     func ensureServerStarted() async {
-        await Self.sharedServerPrimeTask(for: self).value
+        _ = await Self.sharedServerPrimeTask(for: self).value
     }
 
     /// Single-flight prewarm of the adb daemon, shared by the device watcher
@@ -101,7 +101,7 @@ struct ADBController: Sendable {
     /// Concurrent adb callers await the *same* start rather than racing their
     /// own daemon processes.
     private static let serverPrimeLock = NSLock()
-    nonisolated(unsafe) private static var serverPrimeTask: Task<Void, Never>?
+    nonisolated(unsafe) private static var serverPrimeTask: Task<Bool, Never>?
     nonisolated(unsafe) private static var serverPrimeInFlight = false
     nonisolated(unsafe) private static var serverPrimeCompletedAt: Date?
     nonisolated(unsafe) private static var serverPrimeExecutablePath: String?
@@ -117,9 +117,74 @@ struct ADBController: Sendable {
     /// warm-up, notification polling, and `adb mdns services` all start
     /// together).
     private static let serverPrimeFinished = NSCondition()
-    /// Upper bound on that wait: the warm-up's own `start-server` timeout plus
-    /// slack. A wedged warm-up must never block every adb caller indefinitely.
-    nonisolated static let serverPrimeWaitTimeout: TimeInterval = 7
+    /// Upper bound on that wait: the warm-up's own `kill-server` and
+    /// `start-server` timeouts plus slack. A wedged warm-up must never block
+    /// every adb caller indefinitely.
+    nonisolated static let serverPrimeWaitTimeout: TimeInterval = 9
+
+    /// Finds an adb server on our port that Phone Relay did not start.
+    /// Replaceable for tests, which must never stop the user's real server.
+    nonisolated(unsafe) static var replaceableServerPID: @Sendable () -> pid_t? = {
+        Logger.isRunningUnderXCTest ? nil : ADBServerOwner.replaceableServerPID()
+    }
+
+    /// True until the first warm-up of this launch. No adb command has run
+    /// before it, so this app cannot have a mirror for the restart to drop.
+    nonisolated(unsafe) static var checksServerOwnerOnNextPrime = true
+
+    private static func takeLaunchOwnerCheck() -> Bool {
+        serverPrimeLock.withLock {
+            defer { checksServerOwnerOnNextPrime = false }
+            return checksServerOwnerOnNextPrime
+        }
+    }
+
+    /// Runs inside the launch warm-up. It bypasses `run` because that resets the
+    /// warm-up and would release the commands waiting for it.
+    private static func stopServerStartedElsewhere() {
+        commandLock.withLock {
+            guard replaceableServerPID() != nil else { return }
+            let result = asControllerCommand { Tooling.runResult("adb", arguments: ["kill-server"], timeout: 2) }
+            Logger.local("ADB launch owner replacement stop_succeeded=\(result.succeeded)")
+        }
+    }
+
+    /// Check the listener again inside the same lock used by serialized ADB
+    /// commands. If it changed while the repair was queued, leave it alone.
+    static func stopServerForRecovery(expectedPID: pid_t?) -> Bool {
+        commandLock.withLock {
+            guard !Task.isCancelled else { return false }
+            if let expectedPID {
+                guard replaceableServerPID() == expectedPID else {
+                    Logger.local("ADB repair skipped because server ownership changed")
+                    return false
+                }
+            } else if !Logger.isRunningUnderXCTest && ADBServerOwner.isAnotherPhoneRelayRunning() {
+                return false
+            }
+            let stopped = asControllerCommand { Tooling.runResult("adb", arguments: ["kill-server"], timeout: 3) }
+            invalidateServerPrime()
+            return stopped.succeeded
+        }
+    }
+
+    func restartServer(expectedPID: pid_t? = nil) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let stop = Task.detached(priority: .userInitiated) {
+            Self.stopServerForRecovery(expectedPID: expectedPID)
+        }
+        let stopped = await withTaskCancellationHandler {
+            await stop.value
+        } onCancel: {
+            stop.cancel()
+        }
+        guard stopped else {
+            Logger.local("ADB repair could not confirm server stop")
+            return false
+        }
+        // Once stopped, restore service for other callers even after cancellation.
+        return await Self.sharedServerPrimeTask(for: self).value
+    }
 
     /// Commands that manage the daemon itself never wait: `start-server` is
     /// the warm-up, and `kill-server` must stay immediate.
@@ -217,7 +282,7 @@ struct ADBController: Sendable {
     }
 
     /// Synchronous so the lock is never held across a suspension point.
-    private static func sharedServerPrimeTask(for controller: ADBController) -> Task<Void, Never> {
+    private static func sharedServerPrimeTask(for controller: ADBController) -> Task<Bool, Never> {
         let executablePath = Tooling.toolPath(named: "adb")
         serverPrimeLock.lock()
         defer { serverPrimeLock.unlock() }
@@ -237,17 +302,19 @@ struct ADBController: Sendable {
         serverPrimeExecutablePath = executablePath
         let task = Task.detached(priority: .userInitiated) {
             let startedAt = DispatchTime.now().uptimeNanoseconds
-            _ = controller.run(["start-server"], timeout: 6)
+            if takeLaunchOwnerCheck() { stopServerStartedElsewhere() }
+            let result = controller.runResult(["start-server"], timeout: 6)
             let elapsedMilliseconds = (DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
-            Logger.log("ADB server prime phase=started duration_ms=\(elapsedMilliseconds)")
+            Logger.log("ADB server prime phase=\(result.succeeded ? "started" : "failed") duration_ms=\(elapsedMilliseconds)")
             Self.finishServerPrime(executablePath: executablePath)
+            return result.succeeded
         }
         serverPrimeTask = task
         return task
     }
 
     func primeServerIfNeeded() async {
-        await Self.sharedServerPrimeTask(for: self).value
+        _ = await Self.sharedServerPrimeTask(for: self).value
     }
 
     /// When Bonjour is unavailable, `adb mdns services` is the first fallback.

@@ -140,7 +140,14 @@ struct SettingsView: View {
                     icon: "display",
                     isOn: $model.mirrorScreenOffAfterThirtySecondsEnabled,
                     title: "Turn the phone screen off after 30 seconds",
-                    subtitle: "If the mirror is idle, the phone's own display goes dark automatically while mirroring keeps working here. Press ⌘L to do it now."
+                    subtitle: "When the mirror is idle, the phone display turns off. Mirroring continues. Press ⌘L to turn the display off or on."
+                )
+                rowDivider
+                toggleRow(
+                    icon: "hand.tap",
+                    isOn: $model.tapPhoneToWake,
+                    title: "Tap the phone to wake the display",
+                    subtitle: "When Phone Relay turns off the display, tap the phone to turn it back on. The power button keeps its usual behavior."
                 )
             }
 
@@ -156,8 +163,8 @@ struct SettingsView: View {
             }
 
             SettingsGroup(
-                title: "Window chrome",
-                footnote: "Controls the title bar above the phone window."
+                title: "Mirror appearance",
+                footnote: "Changes apply to the mirror window. Screenshots and recordings keep their full frame."
             ) {
                 scrollingPickerRow(
                     icon: "macwindow",
@@ -171,10 +178,28 @@ struct SettingsView: View {
 
                 scrollingPickerRow(
                     icon: "rectangle.topthird.inset.filled",
-                    title: "Style",
+                    title: "Bar style",
                     subtitle: "Floating is a separate bar. Framed grows a title strip and thin rim out from behind the phone."
                 ) {
                     mirrorChromeStylePicker
+                }
+
+                rowDivider
+
+                scrollingPickerRow(
+                    icon: "rectangle.dashed",
+                    title: "Screen corners",
+                    subtitle: model.mirrorCornerStyle == .matchDevice
+                        ? "Uses your phone’s screen shape when available. Otherwise, the corners stay gently rounded."
+                        : "Uses Phone Relay’s original rounded corners at every window size."
+                ) {
+                    Picker("Screen corners", selection: $model.mirrorCornerStyle) {
+                        Text("Match device").tag(MirrorCornerStyle.matchDevice)
+                        Text("Classic").tag(MirrorCornerStyle.classic)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
                 }
             }
 
@@ -682,6 +707,14 @@ struct SettingsView: View {
 
     private var privacyTab: some View {
         VStack(alignment: .leading, spacing: 18) {
+            SettingsGroup(
+                title: "Local log",
+                footnote: "Phone Relay keeps recent activity and errors on this Mac, even when sharing is off. The app never uploads the log. Use Help > Save Diagnostics Bundle to make a redacted copy."
+            ) {
+                Button("Show Log in Finder") { model.revealLogFile() }
+                    .padding(14)
+            }
+
             SettingsGroup(
                 title: "Anonymous diagnostics",
                 footnote: "Diagnostics are technical health events only. Phone Relay does not identify you or collect phone content."

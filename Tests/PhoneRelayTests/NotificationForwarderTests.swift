@@ -73,25 +73,6 @@ final class NotificationForwarderTests: XCTestCase {
     }
 
     @MainActor
-    func testOnboardingLocalNetworkGrantUsesPrompter() async {
-        var promptCount = 0
-        let model = AppModel(
-            startBackgroundServices: false,
-            pairedPhones: [],
-            localNetworkPermissionPrompter: { completion in
-                promptCount += 1
-                completion(true)
-            }
-        )
-
-        model.requestLocalNetworkPermissionFromOnboarding()
-        await Task.yield()
-
-        XCTAssertEqual(promptCount, 1)
-        XCTAssertTrue(model.localNetworkPermissionGrantedForOnboarding)
-    }
-
-    @MainActor
     func testNotificationForwardingTurnsOffWhenPermissionIsDenied() async {
         let defaults = UserDefaults.standard
         let previous = defaults.object(forKey: AppModel.notificationForwardingDefaultsKey)

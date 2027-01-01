@@ -25,6 +25,11 @@ if [[ ! -f "$HELPER_APK" ]] || ! /usr/bin/unzip -tqq "$HELPER_APK"; then
   echo "error: missing or invalid PhoneRelayHelper.apk in $RESOURCE_BUNDLE" >&2
   exit 1
 fi
+DISPLAY_READER="$(dirname "$HELPER_APK")/DisplayGeometry.jar"
+if [[ ! -f "$DISPLAY_READER" ]] || ! /usr/bin/unzip -tqq "$DISPLAY_READER" classes.dex; then
+  echo "error: missing or invalid DisplayGeometry.jar in $RESOURCE_BUNDLE" >&2
+  exit 1
+fi
 if [[ ! -f "$APP/Contents/Frameworks/Sparkle.framework/Sparkle" ]]; then
   echo "error: missing embedded Sparkle framework" >&2
   exit 1

@@ -1896,8 +1896,12 @@ final class MirrorWindowChromeTests: XCTestCase {
     }
 
     @MainActor
-    func testMirrorContentKeepsOldRoundedPhoneShapeInsideChromeShell() throws {
+    func testClassicKeepsOldRoundedPhoneShapeInsideChromeShell() throws {
+        let key = AppModel.mirrorCornerStyleDefaultsKey
+        let original = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(original, forKey: key) }
         let model = AppModel()
+        model.mirrorCornerStyle = .classic
         let session = MirrorSession(model: model, serial: nil)
         let controller = MirrorContentWindowController(model: model, session: session)
 
@@ -1919,8 +1923,12 @@ final class MirrorWindowChromeTests: XCTestCase {
     }
 
     @MainActor
-    func testInsetsAndCornerRadiiScaleWithWindowSize() throws {
+    func testClassicInsetsAndCornerRadiiScaleWithWindowSize() throws {
+        let key = AppModel.mirrorCornerStyleDefaultsKey
+        let original = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(original, forKey: key) }
         let model = AppModel()
+        model.mirrorCornerStyle = .classic
         let session = MirrorSession(model: model, serial: nil)
         let controller = MirrorContentWindowController(model: model, session: session)
         let window = try XCTUnwrap(controller.window)

@@ -99,7 +99,8 @@ extension AppModel {
         live: DiscoveredPhone?,
         authorizedAddress: String?,
         includeSavedAddress: Bool,
-        attempts: Int = 2
+        attempts: Int = 2,
+        ownsPairingState: Bool = false
     ) async -> RememberedWirelessConnectResult {
         let adb = self.adb
         let legacy = legacyWirelessCompatibilityEnabled
@@ -138,16 +139,33 @@ extension AppModel {
         // addresses beside it would only delay the picture.
         let first = Array(route.prefix(1))
         let rest = Array(route.dropFirst())
+        let sources = route.map { address in
+            if address == live?.address { return "discovered" }
+            if address == authorizedAddress { return "authorized" }
+            if address == record.resolvedWiFiAddress { return "saved" }
+            return "fallback"
+        }
+        Logger.local("Wi-Fi dial order=\(sources.isEmpty ? "none" : sources.joined(separator: ","))")
         let triesEncrypted = first.first.map { !Self.isLegacyWirelessAddress($0) } ?? false
-        var result = await dial(first, attempts: triesEncrypted && !rest.isEmpty ? 1 : attempts)
-        if result.connectedAddress == nil, !rest.isEmpty, !Task.isCancelled {
-            let fallback = await dial(rest, attempts: attempts)
-            result.connectedAddress = fallback.connectedAddress
-            result.phoneSerial = fallback.phoneSerial
-            result.connectAttempts += fallback.connectAttempts
-            result.noRouteToHostFailures += fallback.noRouteToHostFailures
-            result.sawReachableNoRoute = result.sawReachableNoRoute || fallback.sawReachableNoRoute
-            result.otherPhoneAddresses += fallback.otherPhoneAddresses
+        func dialRoute() async -> RememberedWirelessConnectResult {
+            var result = await dial(first, attempts: triesEncrypted && !rest.isEmpty ? 1 : attempts)
+            if result.connectedAddress == nil, !rest.isEmpty, !Task.isCancelled {
+                let fallback = await dial(rest, attempts: attempts)
+                result.connectedAddress = fallback.connectedAddress
+                result.phoneSerial = fallback.phoneSerial
+                result.connectAttempts += fallback.connectAttempts
+                result.noRouteToHostFailures += fallback.noRouteToHostFailures
+                result.sawReachableNoRoute = result.sawReachableNoRoute || fallback.sawReachableNoRoute
+                result.otherPhoneAddresses += fallback.otherPhoneAddresses
+            }
+            return result
+        }
+        var result = await dialRoute()
+        // A blocked adb server fails the encrypted address and port 5555 alike,
+        // so neither was really tried. Dial both again through a new server.
+        if result.connectedAddress == nil, result.sawNoRouteToHost, !Task.isCancelled,
+           await replaceADBServerStartedElsewhere(ownsPairingState: ownsPairingState) {
+            result = await dialRoute()
         }
         guard !Task.isCancelled else { return result }
 

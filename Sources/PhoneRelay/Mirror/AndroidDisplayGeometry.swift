@@ -1,0 +1,29 @@
+import Foundation
+
+enum AndroidDisplayGeometry {
+    /// Feed the bundled reader to a single shell over stdin. The temporary
+    /// directory belongs to this invocation, even during rapid reconnections.
+    private static let command = """
+        exec 2>/dev/null
+        [ "$(getprop ro.build.version.sdk)" -ge 31 ] || exit 0
+        umask 077
+        dir=$(mktemp -d /data/local/tmp/phone-relay-display.XXXXXXXX) || exit 1
+        trap 'rm -f "$dir/display.jar"; rmdir "$dir"' EXIT
+        cat > "$dir/display.jar" && chmod 400 "$dir/display.jar" || exit 1
+        CLASSPATH="$dir/display.jar" app_process / com.mallenkb.phonerelay.DisplayGeometry
+        """
+
+    /// Never infer the target from the other devices attached to adb.
+    static func read(serial: String) -> MirrorDisplayGeometry? {
+        guard !serial.isEmpty, !Logger.isRunningUnderXCTest, !Task.isCancelled,
+              let url = Bundle.module.url(forResource: "DisplayGeometry", withExtension: "jar"),
+              let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        let result = Tooling.runResult(
+            "adb", arguments: ["-s", serial, "shell", "-T", command],
+            timeout: 4, standardInput: file
+        )
+        guard result.succeeded, !Task.isCancelled else { return nil }
+        return MirrorDisplayGeometry.parse(result.output)
+    }
+}

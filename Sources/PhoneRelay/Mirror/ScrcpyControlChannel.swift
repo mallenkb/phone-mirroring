@@ -71,6 +71,8 @@ final class ScrcpyControlChannel {
         case mediaPrevious = 88
         case appSwitch = 187
         case menu = 82
+        /// Wakes a sleeping phone. Unlike POWER it does nothing when awake.
+        case wakeUp = 224
     }
 
     static let pointerIDMouse: UInt64 = 0xFFFF_FFFF_FFFF_FFFF
@@ -178,8 +180,10 @@ final class ScrcpyControlChannel {
         sendKeycode(action: .up, keycode: AndroidKey.ctrlLeft.rawValue, metastate: 0)
     }
 
-    func sendDisplayPowerMode(_ mode: DisplayPowerMode) {
-        write(Self.displayPowerMessage(mode))
+    func sendDisplayPowerMode(_ mode: DisplayPowerMode, onFailure: @escaping @Sendable () -> Void = {}) {
+        connection.send(content: Self.displayPowerMessage(mode), completion: .contentProcessed { error in
+            if error != nil { onFailure() }
+        })
     }
 
     func sendText(_ text: String) {

@@ -235,7 +235,7 @@ struct WindowRegistrationView: NSViewRepresentable {
             toolbar.ignoresMouseEvents = false
             if isFramed {
                 let framedView = MirrorFramedChromeView(chromeBar: chromeBar)
-                framedView.phoneCornerRadius = MirrorContentWindowController.onboardingCornerRadius()
+                framedView.phoneCorners = .uniform(MirrorContentWindowController.onboardingCornerRadius())
                 framedChromeView = framedView
                 // The phone window's shadow stays the only shadow, hovered or not.
                 toolbar.hasShadow = false

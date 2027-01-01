@@ -154,6 +154,10 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
     /// Non-nil while the toolbar uses `MirrorChromeStyle.framed`.
     private var framedChromeView: MirrorFramedChromeView?
     private var chromeStyleCancellable: AnyCancellable?
+    private var cornerStyleCancellable: AnyCancellable?
+    private var displayGeometry: MirrorDisplayGeometry?
+    private var phoneCorners = MirrorCornerRadii.uniform(cornerRadius)
+    private let displayMask = CAShapeLayer()
     private var revealMonitors: [Any] = []
     private var renderTopConstraint: NSLayoutConstraint?
     private var renderLeadingConstraint: NSLayoutConstraint?
@@ -737,22 +741,57 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
         renderTopConstraint?.constant = 0
     }
 
+    func setDisplayGeometry(_ geometry: MirrorDisplayGeometry?) {
+        displayGeometry = geometry
+        applyScaledRenderInsets()
+        window?.invalidateShadow()
+    }
+
     private func applyScaledRenderInsets() {
         guard let window, !isInFullscreen else { return }
         applyScaledChromeHeight()
         let inset = scaledScreenInset(for: window)
-        let mirrorRadius = Self.mirrorCornerRadius(
-            forWindowHeight: window.frame.height,
-            minHeight: window.minSize.height,
-            maxHeight: window.maxSize.height
-        )
-        let shellRadius = mirrorRadius
         renderLeadingConstraint?.constant = inset
         renderTrailingConstraint?.constant = -inset
         renderBottomConstraint?.constant = -inset
         renderTopConstraint?.constant = 0
-        rootView.layer?.cornerRadius = shellRadius
-        renderView.cornerRadius = mirrorRadius
+
+        guard let layer = rootView.layer else { return }
+        let bounds = rootView.bounds
+        let geometry = model.mirrorCornerStyle == .matchDevice ? displayGeometry : nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let geometry {
+            // The root clips the whole surface, including the locked overlay.
+            // A second continuous curve on the video would trim real pixels.
+            phoneCorners = geometry.corners(in: bounds.size)
+            renderView.cornerRadius = 0
+            layer.cornerCurve = .circular
+            if geometry.outline == nil && phoneCorners == .uniform(phoneCorners.topLeft) {
+                layer.mask = nil
+                layer.cornerRadius = phoneCorners.topLeft
+            } else {
+                layer.cornerRadius = 0
+                displayMask.frame = bounds
+                displayMask.path = geometry.path(in: bounds)
+                layer.mask = displayMask
+            }
+        } else {
+            let radius = model.mirrorCornerStyle == .classic
+                ? Self.mirrorCornerRadius(
+                    forWindowHeight: window.frame.height,
+                    minHeight: window.minSize.height,
+                    maxHeight: window.maxSize.height
+                )
+                : MirrorCornerRadii.fallbackRadius(for: bounds.size)
+            phoneCorners = .uniform(radius)
+            layer.mask = nil
+            layer.cornerCurve = .continuous
+            layer.cornerRadius = radius
+            renderView.cornerRadius = radius
+        }
+        CATransaction.commit()
+        framedChromeView?.phoneCorners = phoneCorners
     }
 
     private func tightenWindowAroundRenderContent() {
@@ -914,6 +953,15 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
         // The toolbar lives in its own borderless child window floating above
         // the phone — not inside this content view.
         installToolbarWindow(parent: window)
+        cornerStyleCancellable = model.$mirrorCornerStyle
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.applyScaledRenderInsets()
+                self.session?.refreshDisplayGeometry()
+            }
         chromeStyleCancellable = model.$mirrorChromeStyle
             .dropFirst()
             .removeDuplicates()
@@ -1240,7 +1288,7 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
 
     private func repositionToolbarWindow() {
         guard let window, let toolbar = toolbarWindow else { return }
-        framedChromeView?.phoneCornerRadius = rootView.layer?.cornerRadius ?? Self.cornerRadius
+        framedChromeView?.phoneCorners = phoneCorners
         toolbar.setFrame(toolbarVisibleFrame(for: window), display: true)
     }
 
@@ -1576,7 +1624,7 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
         toolbar: NSWindow,
         framedView: MirrorFramedChromeView
     ) {
-        framedView.phoneCornerRadius = rootView.layer?.cornerRadius ?? Self.cornerRadius
+        framedView.phoneCorners = phoneCorners
         if visible {
             chromeBar.setControlsVisible(true)
             toolbar.alphaValue = 1
@@ -1652,9 +1700,7 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
     private func captureNormalWindowFrameBeforeFullscreen(from window: NSWindow) {
         guard !window.styleMask.contains(.fullScreen), !isEffectivelyFullscreen(window) else { return }
         normalWindowFrameBeforeFullscreen = window.frame
-        if let radius = rootView.layer?.cornerRadius, radius > 0 {
-            normalShellCornerRadiusBeforeFullscreen = radius
-        }
+        normalShellCornerRadiusBeforeFullscreen = rootView.layer?.cornerRadius
     }
 
     private func restoreNormalWindowFrameAfterFullscreenIfNeeded(animated: Bool) {
@@ -1789,6 +1835,8 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        // A display outline is in window coordinates and must never clip fullscreen.
+        rootLayer.mask = nil
         rootLayer.cornerRadius = radius
         rootLayer.backgroundColor = background
         rootLayer.borderColor = Self.shellBorderColor(for: rootView)
@@ -2024,6 +2072,7 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
         isAnimatingFullscreenTransition = false
         setFullscreenChromeSuppressed(false)
         applyFullscreenShell(false, animationDuration: nil)
+        applyScaledRenderInsets()
     }
 
     func windowDidFailToExitFullScreen(_ window: NSWindow) {

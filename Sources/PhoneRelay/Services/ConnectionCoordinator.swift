@@ -22,6 +22,18 @@ final class ConnectionCoordinator {
         case systemWake(eventID: UInt64)
         case disconnectRecovery
 
+        // evidenceKey embeds the endpoint and must never be logged.
+        var logName: String {
+            switch self {
+            case .launch: return "launch"
+            case .discovery: return "discovery"
+            case .watcher: return "watcher"
+            case .networkRestored: return "network-restored"
+            case .systemWake: return "wake"
+            case .disconnectRecovery: return "disconnect"
+            }
+        }
+
         var evidenceKey: String? {
             switch self {
             case .launch, .watcher, .disconnectRecovery:
@@ -176,7 +188,10 @@ final class ConnectionCoordinator {
     var lastUSBWiFiAddressPrefillAt: Date?
     var launchReconnectDeadline: Date?
     var lastADBDaemonRecoveryAt: Date?
-    var adbDaemonRecoveryInFlight = false
+    var progressWillChange: (() -> Void)?
+    var adbDaemonRecoveryInFlight = false {
+        willSet { if newValue != adbDaemonRecoveryInFlight { progressWillChange?() } }
+    }
     var sessionAutoConnectSuspendedRecordIDs = Set<PairedPhoneRecord.ID>()
     var usbWiFiHandoffCandidate: USBWiFiHandoffCandidate?
     var failedLegacyHandoffSerials: [String: LegacyHandoffFailureState] = [:]
@@ -185,6 +200,7 @@ final class ConnectionCoordinator {
     private(set) var discoveredWiFiConnectGeneration = 0
     private(set) var wirelessRouteVerificationGeneration = 0
     private(set) var adbDaemonRecoveryGeneration = 0
+    private(set) var verifiedRecoveryGeneration: Int?
 
     // Event sources and watcher suspension belong to the same lifecycle as the
     // connection tasks. Keeping them here prevents AppModel teardown from
@@ -224,7 +240,10 @@ final class ConnectionCoordinator {
     var usbWiFiMACRefreshedAt: [String: Date] = [:]
     var fixConnectionStatusClearTask: Task<Void, Never>?
     var automaticReconnectTask: Task<Void, Never>?
-    var automaticReconnectState: AutomaticReconnectState = .idle
+    var lastLoggedReconnectBlock: String?
+    var automaticReconnectState: AutomaticReconnectState = .idle {
+        willSet { if newValue != automaticReconnectState { progressWillChange?() } }
+    }
     var automaticReconnectGeneration = 0
     private(set) var automaticReconnectTaskGeneration = 0
     var automaticReconnectRecordCursor = 0
@@ -434,8 +453,9 @@ final class ConnectionCoordinator {
         adbDaemonRecoveryInFlight && adbDaemonRecoveryGeneration == generation
     }
 
-    func finishADBDaemonRecovery(_ generation: Int) {
+    func finishADBDaemonRecovery(_ generation: Int, verified: Bool = false) {
         guard isCurrentADBDaemonRecovery(generation) else { return }
+        verifiedRecoveryGeneration = verified ? generation : nil
         adbDaemonRecoveryInFlight = false
         adbDaemonRecoveryTask = nil
     }
@@ -656,6 +676,7 @@ final class ConnectionCoordinator {
         }
         pendingAutomaticEvidenceKeys.insert(evidenceKey)
         automaticReconnectBypassPending = true
+        Logger.local("Automatic reconnect phase=wake task=\(automaticReconnectTaskGeneration) trigger=\(trigger.logName)")
         wakeAutomaticReconnect()
     }
 

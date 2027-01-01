@@ -473,6 +473,13 @@ extension AppModel {
     func requestAutomaticReconnect(
         trigger: ConnectionCoordinator.AutomaticReconnectTrigger
     ) {
+        // Repeated watcher polls should not evict the original failure.
+        func logBlockedRequest() {
+            let reason = backgroundServicesEnabled ? automaticReconnectIdleReason() : "background services disabled"
+            guard connectionCoordinator.lastLoggedReconnectBlock != reason else { return }
+            connectionCoordinator.lastLoggedReconnectBlock = reason
+            Logger.local("Automatic reconnect phase=skipped trigger=\(trigger.logName) reason=\(reason)")
+        }
         guard Self.automaticReconnectTriggerAllowed(
                 explicitDeviceSetupRequired: explicitDeviceSetupRequired,
                 isFirstRunOnboardingActive: isFirstRunOnboardingActive,
@@ -484,7 +491,10 @@ extension AppModel {
               mirrorLaunchTask == nil,
               !isPairing,
               !isAutoReconnectSuppressedForManualDisconnect,
-              !connectionCoordinator.hasManualConnectionWorkInFlight else { return }
+              !connectionCoordinator.hasManualConnectionWorkInFlight else {
+            logBlockedRequest()
+            return
+        }
         let records = automaticWirelessReconnectRecords
         let allowSingleCandidateFallback = records.count == 1
         let discoveredAddress: String?
@@ -508,7 +518,11 @@ extension AppModel {
                 in: discoveredPhones,
                 allowSingleCandidateFallback: allowSingleCandidateFallback
             ) != nil
-        }) ?? records.first else { return }
+        }) ?? records.first else {
+            logBlockedRequest()
+            return
+        }
+        connectionCoordinator.lastLoggedReconnectBlock = nil
         if evidenceRecord != nil {
             connectionCoordinator.automaticReconnectPreferredRecordID = record.id
         }
@@ -522,6 +536,7 @@ extension AppModel {
         }
 
         let taskGeneration = connectionCoordinator.beginAutomaticReconnectTask()
+        Logger.local("Automatic reconnect phase=scheduled task=\(taskGeneration) trigger=\(trigger.logName) candidates=\(records.count)")
         connectionCoordinator.automaticReconnectTask = Task { [weak self] in
             guard let self else { return }
             await self.runAutomaticReconnectLoop(
@@ -564,6 +579,7 @@ extension AppModel {
         taskGeneration: Int
     ) async {
         defer {
+            Logger.local("Automatic reconnect phase=finished task=\(taskGeneration) cancelled=\(Task.isCancelled)")
             if connectionCoordinator.ownsAutomaticReconnectTask(
                 taskGeneration: taskGeneration
             ) {
@@ -608,6 +624,8 @@ extension AppModel {
                 let retryAt = connectionCoordinator
                     .automaticRetryStates[record.id]?.nextRetryAt ?? .distantPast
                 if retryAt > now {
+                    let delay = String(format: "%.1f", retryAt.timeIntervalSince(now))
+                    Logger.local("Automatic reconnect phase=waiting task=\(taskGeneration) retry_in=\(delay)s")
                     await connectionCoordinator.sleepUntilAutomaticReconnect(retryAt)
                     guard connectionCoordinator.ownsAutomaticReconnectTask(
                         taskGeneration: taskGeneration
@@ -620,11 +638,12 @@ extension AppModel {
             guard let generation = connectionCoordinator.beginAutomaticReconnect(
                 recordID: record.id
             ) else {
+                Logger.local("Automatic reconnect phase=stopped task=\(taskGeneration) reason=manual-disconnect")
                 return
             }
-            Logger.log(
-                "Automatic reconnect phase=attempt-start phone=\(record.displayName) task=\(taskGeneration) attempt=\(generation)"
-            )
+            let attemptStart = Date()
+            let context = "task=\(taskGeneration) attempt=\(generation)"
+            Logger.local("Automatic reconnect phase=attempt-start \(context) foreground=\(isConnectionAttemptForegrounded)")
 
             isAutoConnecting = true
             if hasCompletedSuccessfulMirrorConnection {
@@ -666,9 +685,7 @@ extension AppModel {
                 // stale "plug in once" verdict so a later unrelated failure
                 // can't inherit it.
                 wirelessListenerMissingRecordIDs.remove(record.id)
-                Logger.log(
-                    "Automatic reconnect phase=connected phone=\(record.displayName) task=\(taskGeneration) attempt=\(generation)"
-                )
+                Logger.local("Automatic reconnect phase=connected \(context) duration_ms=\(Int(-attemptStart.timeIntervalSinceNow * 1000))")
                 isRecoveringConnection = false
                 isAwaitingReconnect = false
                 return
@@ -685,8 +702,9 @@ extension AppModel {
                     maximumDelay: isConnectionAttemptForegrounded ? 5 : nil
                 )
                 let failureCount = connectionCoordinator.automaticRetryStates[record.id]?.failureCount ?? 1
-                Logger.log(
-                    "Automatic reconnect phase=attempt-failed phone=\(record.displayName) task=\(taskGeneration) attempt=\(generation) failure=\(failure.rawValue) count=\(failureCount) retry_in=\(String(format: "%.1f", max(0, retryAt.timeIntervalSinceNow)))s"
+                let reason = failure.rawValue
+                Logger.local(
+                    "Automatic reconnect phase=attempt-failed \(context) reason=\(reason) count=\(failureCount) duration_ms=\(Int(-attemptStart.timeIntervalSinceNow * 1000)) retry_in=\(String(format: "%.1f", max(0, retryAt.timeIntervalSinceNow)))s"
                 )
                 // A swept-and-silent LAN is proof, not a guess: nothing here
                 // speaks adb, so more waiting cannot help. Say so on the first
@@ -705,7 +723,7 @@ extension AppModel {
                                 : "\(record.title) is no longer accepting Wi-Fi connections. This usually happens after the phone restarts. Plug the cable in for a moment to turn them back on, then unplug it."
                         )
                     }
-                } else if failureCount >= 4 {
+                } else if failureCount >= 4, failure != .localNetworkDenied {
                     // Pairing-required is the one plateau failure that is
                     // provably the user's to fix — the phone only advertises
                     // its pairing service — so say that instead of "waiting".
@@ -775,6 +793,10 @@ extension AppModel {
         let canUpgrade = live?.kind == .wirelessDebugging
             && !Self.refusedEncryptedWiFiRecently(record)
             && (authorizedAddress.map(Self.isLegacyWirelessAddress) ?? false)
+        let context = "task=\(taskGeneration) attempt=\(attemptGeneration)"
+        Logger.local(
+            "Automatic reconnect phase=routes \(context) discovered=\(live != nil) authorized=\(authorizedAddress != nil) saved=\(record.resolvedWiFiAddress != nil) prefer_current_network=\(networkChanged) legacy_allowed=\(legacyWirelessCompatibilityEnabled)"
+        )
         var result = RememberedWirelessConnectResult(
             connectedAddress: nil,
             connectAttempts: 0,
@@ -802,15 +824,15 @@ extension AppModel {
             guard ownsAttempt() else { return .failed(.temporarilyUnavailable) }
         }
         if result.connectedAddress == nil {
-            if networkChanged, live == nil {
-                Logger.log("Automatic reconnect detected a new network with no live endpoint for \(record.displayName)")
-            }
             let current = pairedPhones.first { $0.id == record.id } ?? record
             result = await dialSavedPhone(
                 current,
                 live: live,
                 authorizedAddress: authorizedAddress,
                 includeSavedAddress: !networkChanged
+            )
+            Logger.local(
+                "Automatic reconnect phase=dial-result \(context) connected=\(result.connectedAddress != nil) dials=\(result.connectAttempts) no_route=\(result.noRouteToHostFailures) no_route_after_tcp_success=\(result.sawReachableNoRoute) permission_confirmed=\(isLocalNetworkAllowed)"
             )
         }
         guard ownsAttempt() else { return .failed(.temporarilyUnavailable) }
@@ -832,7 +854,9 @@ extension AppModel {
             return .connected(sessionAddress: connectedAddress, phoneSerial: result.phoneSerial)
         }
 
-        if result.sawNoRouteToHost && !localNetworkPermissionGrantedForOnboarding {
+        // ADB and Bonjour can have different network access. Only an
+        // explicit policy denial justifies sending the user to Settings.
+        if result.sawNoRouteToHost, localNetworkAccess == .blocked {
             presentLocalNetworkPermissionHint()
             return .failed(.localNetworkDenied)
         }
@@ -841,6 +865,12 @@ extension AppModel {
         }
         if latestHasUnauthorizedUSBDevice {
             return .failed(.unauthorizedUSB)
+        }
+        if result.sawNoRouteToHost {
+            if result.sawReachableNoRoute {
+                recoverADBDaemonIfSafe(reason: "TCP reached the phone but adb did not")
+            }
+            return .failed(.temporarilyUnavailable)
         }
         let services = await Task.detached { adb.mdnsServices() }.value
         guard ownsAttempt() else { return .failed(.temporarilyUnavailable) }
@@ -1148,11 +1178,13 @@ extension AppModel {
                     return
                 }
                 self.noteConnectionStall(
-                    readiness.sawNoRouteToHost ? .localNetworkDenied : .wirelessTargetUnreachable,
+                    readiness.sawNoRouteToHost && self.localNetworkAccess == .blocked ? .localNetworkDenied : .wirelessTargetUnreachable,
                     detail: "\(address) did not answer the adb readiness probe."
                 )
                 if readiness.sawReachableNoRoute {
                     self.recoverADBDaemonIfSafe(reason: "reachable port but adb no-route for \(address)")
+                } else if readiness.sawNoRouteToHost {
+                    _ = await self.replaceADBServerStartedElsewhere()
                 }
                 self.completeDiscoveredWiFiConnect(
                     generation: connectGeneration,
@@ -1245,9 +1277,6 @@ extension AppModel {
                 return
             }
 
-            // A saved route that fails every connect with "No route to host" is a
-            // macOS Local Network denial, not an offline phone — surface it
-            // instead of collapsing it into a generic readiness failure.
             if result.sawNoRouteToHost {
                 self.presentLocalNetworkPermissionHint()
             }
@@ -1272,11 +1301,13 @@ extension AppModel {
             self.isAutoConnecting = !self.autoConnectTargetsInFlight.isEmpty
             Logger.log("Auto-connect to saved Wi-Fi route \(savedAddress) failed readiness check")
             self.noteConnectionStall(
-                result.sawNoRouteToHost ? .localNetworkDenied : .wirelessTargetUnreachable,
+                result.sawNoRouteToHost && self.localNetworkAccess == .blocked ? .localNetworkDenied : .wirelessTargetUnreachable,
                 detail: "Saved route \(savedAddress) did not answer; IP recovery found nothing new."
             )
             if result.sawReachableNoRoute {
                 self.recoverADBDaemonIfSafe(reason: "reachable port but adb no-route for \(savedAddress)")
+            } else if result.sawNoRouteToHost {
+                _ = await self.replaceADBServerStartedElsewhere()
             }
         }
     }
@@ -1348,6 +1379,7 @@ extension AppModel {
             cooldown: activeWiFiRecoveryCooldown,
             ignoreCooldown: ignoreCooldown
         ) {
+            Logger.local("Wi-Fi recovery phase=skipped reason=cooldown")
             return nil
         }
         wifiAddressRecoveryAttemptedAt[record.id] = now
@@ -1357,7 +1389,10 @@ extension AppModel {
         let hasIdentity = record.wifiMACAddress != nil
             || record.resolvedUSBSerial?.isEmpty == false
             || PairedPhoneStore.isSpecificDeviceName(record.displayName)
-        guard hasIdentity else { return nil }
+        guard hasIdentity else {
+            Logger.local("Wi-Fi recovery phase=skipped reason=no-identity")
+            return nil
+        }
 
         let adb = self.adb
         let target = WiFiAddressRecovery.Target(
@@ -1366,7 +1401,7 @@ extension AppModel {
             displayName: record.displayName,
             lastKnownIP: record.resolvedWiFiAddress ?? record.observedWiFiIPAddress
         )
-        Logger.log("Wi-Fi recovery: hunting for \(record.displayName) (mac=\(record.wifiMACAddress ?? "nil"))")
+        Logger.local("Wi-Fi recovery phase=search prioritize_current_network=\(prioritizeCurrentNetwork)")
 
         let outcome = await WiFiAddressRecovery.recoverDetailed(
             adb: adb,
@@ -1393,6 +1428,7 @@ extension AppModel {
         } else {
             wirelessListenerMissingRecordIDs.remove(record.id)
         }
+        Logger.local("Wi-Fi recovery phase=search-result swept=\(outcome.didSweep) found=\(outcome.address != nil) closed_port=\(outcome.phoneHostWithClosedPort != nil) authorized=\(isLiveOnWiFi)")
         guard let recovered = outcome.address else { return nil }
 
         let readiness = await Self.connectToRememberedWirelessReadiness(
@@ -1405,6 +1441,7 @@ extension AppModel {
                 await Self.preflightLocalNetworkAccess(address: address)
             }
         )
+        Logger.local("Wi-Fi recovery phase=verification connected=\(readiness.connectedAddress != nil) dials=\(readiness.connectAttempts) no_route=\(readiness.noRouteToHostFailures)")
         correctSavedSerial(of: record.id, to: readiness.phoneSerial)
         return readiness.connectedAddress
     }
@@ -1678,20 +1715,18 @@ extension AppModel {
             lastPresenceAutoConnectAttemptAt = Date()
             isAutoConnecting = true
             stopQRCodePairingSession()
-            Logger.log("Known Wi-Fi phone discovered via mDNS; verifying before auto-connect address=\(phone.address)")
             requestAutomaticReconnect(trigger: .watcher)
             return
         }
 
-        if let record = Self.rememberedWirelessAutoConnectRecord(
+        if Self.rememberedWirelessAutoConnectRecord(
             in: records,
             failedTargets: failedAutoConnectTargets,
             listenerMissingRecordIDs: connectionCoordinator.wirelessListenerMissingRecordIDs
-        ) {
+        ) != nil {
             lastPresenceAutoConnectAttemptAt = Date()
             isAutoConnecting = true
             stopQRCodePairingSession()
-            Logger.log("Known Wi-Fi phone has saved route; verifying before auto-connect address=\(record.lastAddress)")
             requestAutomaticReconnect(trigger: .watcher)
         }
     }
@@ -2188,6 +2223,9 @@ extension AppModel {
                 guard let self else { return }
                 let previous = self.lastNetworkPathWasSatisfied
                 self.lastNetworkPathWasSatisfied = satisfied
+                if previous != satisfied {
+                    Logger.local("Mac network path available=\(satisfied) initial=\(previous == nil)")
+                }
                 if !satisfied {
                     self.scheduleNetworkPathLossConfirmation()
                     return
@@ -2224,6 +2262,7 @@ extension AppModel {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                Logger.local("Mac woke from sleep")
                 self?.nudgeAutoReconnectAfterSystemEvent(reason: "mac woke from sleep")
             }
         }
@@ -2326,18 +2365,28 @@ extension AppModel {
     /// identity and silently breaks every Wi-Fi connect). Only ever touches
     /// the daemon the app itself talks to, never mid-mirror, cooldown-limited,
     /// and every step is logged.
-    func recoverADBDaemonIfSafe(force: Bool = false, reason: String) {
+    ///
+    /// - Parameter ownsPairingState: the caller set `isPairing` itself for a
+    ///   Wi-Fi reconnect, so that flag doesn't mean a pairing is under way.
+    /// - Returns: whether a restart was started.
+    @discardableResult
+    func recoverADBDaemonIfSafe(
+        force: Bool = false,
+        ownsPairingState: Bool = false,
+        expectedPID: pid_t? = nil,
+        reason: String
+    ) -> Bool {
         guard Self.shouldAttemptADBDaemonRecovery(
             isMirroring: isMirroring,
             hasMirrorSession: mirrorSession != nil,
             hasMirrorLaunchTask: mirrorLaunchTask != nil,
-            isPairing: isPairing,
+            isPairing: isPairing && !ownsPairingState,
             inFlight: adbDaemonRecoveryInFlight,
             lastAttemptAt: lastADBDaemonRecoveryAt,
             force: force
         ) else {
             Logger.log("adb daemon recovery skipped (\(reason)): mirror/pairing active, already running, or cooling down")
-            return
+            return false
         }
         let generation = connectionCoordinator.beginADBDaemonRecovery()
         let adb = self.adb
@@ -2350,37 +2399,77 @@ extension AppModel {
             guard !self.isMirroring,
                   self.mirrorSession == nil,
                   self.mirrorLaunchTask == nil,
-                  !self.isPairing
+                  !self.isPairing || ownsPairingState
             else {
                 Logger.log("adb daemon recovery cancelled (\(reason)): mirror or pairing became active")
                 self.connectionCoordinator.finishADBDaemonRecovery(generation)
                 return
             }
             self.lastADBDaemonRecoveryAt = Date()
-            Logger.log("adb daemon recovery (\(reason)): step 1/3 restarting app-owned adb server")
-            _ = await Task.detached(priority: .userInitiated) {
-                adb.run(["kill-server"], timeout: 3)
+            let coordinator = self.connectionCoordinator
+            var verified = false
+            defer {
+                if coordinator.isCurrentADBDaemonRecovery(generation) {
+                    coordinator.finishADBDaemonRecovery(generation, verified: verified)
+                }
+            }
+            Logger.local("ADB repair phase=restart")
+            let started = await adb.restartServer(expectedPID: expectedPID)
+            guard !Task.isCancelled, coordinator.isCurrentADBDaemonRecovery(generation) else { return }
+            guard started else {
+                if force { self.showFixConnectionStatus("Couldn't restart ADB. Close any other copy of Phone Relay and try again.") }
+                Logger.local("ADB repair failed at restart")
+                return
+            }
+            let scan = await Task.detached {
+                adb.runResult(["devices", "-l"], timeout: Self.adbDeviceListTimeout)
             }.value
-            guard !Task.isCancelled,
-                  self.connectionCoordinator.isCurrentADBDaemonRecovery(generation)
-            else { return }
-            await adb.ensureServerStarted()
-            Logger.log("adb daemon recovery (\(reason)): step 2/3 server restarted; rescanning devices")
-            let output = await Task.detached {
-                adb.run(["devices", "-l"], timeout: Self.adbDeviceListTimeout)
-            }.value
-            guard !Task.isCancelled,
-                  self.connectionCoordinator.isCurrentADBDaemonRecovery(generation)
-            else { return }
-            self.connectionCoordinator.finishADBDaemonRecovery(generation)
-            self.applyDevicePresence(output)
-            // Past failures were evidence about the old daemon — forget them
-            // and let the watcher act immediately.
+            guard !Task.isCancelled, coordinator.isCurrentADBDaemonRecovery(generation) else { return }
+            guard Self.validDeviceList(scan) else {
+                if force { self.showFixConnectionStatus("ADB didn't return a device list. Try again.") }
+                Logger.local("ADB repair failed at device scan")
+                return
+            }
+            verified = true
+            // A valid empty list proves that adb responds, not that a phone
+            // has reconnected. Only the normal readiness check proves that.
+            self.applyDevicePresence(scan.output)
             self.failedAutoConnectTargets.removeAll()
             self.lastPresenceAutoConnectAttemptAt = nil
             self.wakeDeviceWatcher()
-            Logger.log("adb daemon recovery (\(reason)): step 3/3 done; devices=\(Self.authorizedADBDevices(in: output).count)")
+            let count = Self.authorizedADBDevices(in: scan.output).count
+            Logger.local("ADB repair verified authorized_devices=\(count)")
+            if force {
+                self.showFixConnectionStatus(count == 0
+                    ? "ADB is responding. No authorized phone found yet."
+                    : "ADB is responding and found an authorized device.")
+            }
         }
+        return true
+    }
+
+    nonisolated static func validDeviceList(_ result: Tooling.RunResult) -> Bool {
+        result.succeeded && result.output.split(whereSeparator: \.isNewline).contains {
+            $0.trimmingCharacters(in: .whitespaces) == "List of devices attached"
+        }
+    }
+
+    /// A previously launched server can inherit different Local Network access.
+    /// - Returns: whether the addresses are worth dialing again.
+    func replaceADBServerStartedElsewhere(ownsPairingState: Bool = false) async -> Bool {
+        let pid = await Task.detached { ADBController.replaceableServerPID() }.value
+        guard let pid, !Task.isCancelled,
+              recoverADBDaemonIfSafe(
+                ownsPairingState: ownsPairingState,
+                expectedPID: pid,
+                reason: "No route to host through adb server pid=\(pid), which Phone Relay did not start"
+              )
+        else { return false }
+        let generation = connectionCoordinator.adbDaemonRecoveryGeneration
+        await connectionCoordinator.adbDaemonRecoveryTask?.value
+        return connectionCoordinator.verifiedRecoveryGeneration == generation
+            && connectionCoordinator.adbDaemonRecoveryGeneration == generation
+            && !Task.isCancelled && !isMirroring && mirrorSession == nil && mirrorLaunchTask == nil
     }
 
     /// User-initiated remedy ladder behind the Fix Connection button. Safe by
@@ -2421,7 +2510,7 @@ extension AppModel {
         }
         connectionCoordinator.lastFixConnectionAt = Date()
         Logger.log("Fix Connection requested by user")
-        hasShownLocalNetworkPermissionHint = false
+        recheckLocalNetworkAccess(refreshAll: true)
         failedAutoConnectTargets.removeAll()
         wifiAddressRecoveryAttemptedAt.removeAll()
         lastPresenceAutoConnectAttemptAt = nil
@@ -2435,7 +2524,9 @@ extension AppModel {
             return
         }
         showFixConnectionStatus("Restarting the adb connection and rescanning devices…")
-        recoverADBDaemonIfSafe(force: true, reason: "fix-connection button")
+        if !recoverADBDaemonIfSafe(force: true, reason: "fix-connection button") {
+            showFixConnectionStatus("A connection or repair is already in progress.")
+        }
     }
 
     // MARK: - USB attach → immediate scan
@@ -3344,7 +3435,7 @@ extension AppModel {
         guard remainingBudget() > 0.05 else {
             if connectAttempts > 0,
                connectAttempts == noRouteToHostFailures,
-               !localNetworkPermissionGrantedForOnboarding {
+               localNetworkAccess == .blocked {
                 presentLocalNetworkPermissionHint()
             }
             return false
@@ -3410,7 +3501,7 @@ extension AppModel {
         guard remainingBudget() > 0.05 else {
             if connectAttempts > 0,
                connectAttempts == noRouteToHostFailures,
-               !localNetworkPermissionGrantedForOnboarding {
+               localNetworkAccess == .blocked {
                 presentLocalNetworkPermissionHint()
             }
             return false
@@ -3480,7 +3571,7 @@ extension AppModel {
 
         if connectAttempts > 0,
            connectAttempts == noRouteToHostFailures,
-           !localNetworkPermissionGrantedForOnboarding {
+           localNetworkAccess == .blocked {
             presentLocalNetworkPermissionHint()
         }
         Logger.log("Wi-Fi handoff phase=failed usb=\(usbDevice.serial) connect_attempts=\(connectAttempts) no_route=\(noRouteToHostFailures) budget_remaining=\(String(format: "%.2f", remainingBudget()))")
@@ -3511,37 +3602,24 @@ extension AppModel {
         )
     }
 
-    nonisolated static let localNetworkBlockedErrorTitle = "Local Network may be blocked"
+    nonisolated static let localNetworkBlockedErrorTitle = "Local Network is blocked"
     nonisolated static let usbPhoneNotFoundErrorTitle = "USB phone not found"
     nonisolated static let wifiConnectionNotReadyErrorTitle = "Wi-Fi connection not ready"
     nonisolated static let wifiPairingRequiredErrorTitle = "Wireless debugging needs pairing"
     nonisolated static let wifiListenerMissingErrorTitle = "Plug in once to re-enable Wi-Fi"
 
-    /// "No route to host" on every attempt — while the phone can reach the Mac
-    /// — is usually macOS denying this app's Local Network permission, which can
-    /// reset on ad-hoc re-signs.
-    ///
-    /// With USB plugged in, mirroring still works, so keep the diagnosis to the
-    /// log and don't cover the connection screen. But when Wi-Fi is the *only*
-    /// path — e.g. reopening the app with the cable unplugged — a silent "No route
-    /// to host" looks exactly like "it didn't save / just won't reconnect". In
-    /// that case surface the real, fixable error so the user can grant access; the
-    /// background reconnect loop keeps trying and connects automatically the moment
-    /// Local Network is allowed.
-    func presentLocalNetworkPermissionHint() {
-        if !hasShownLocalNetworkPermissionHint {
-            hasShownLocalNetworkPermissionHint = true
-            Logger.log("Wi-Fi connects failing with 'No route to host' — likely macOS Local Network permission. Open System Settings > Privacy & Security > Local Network and enable Phone Relay if wireless handoff should be used.")
-        }
-        guard Self.shouldSurfaceLocalNetworkError(
+    /// This is the only place that offers a permission remedy for a failed dial.
+    @discardableResult
+    func presentLocalNetworkPermissionHint() -> Bool {
+        guard localNetworkAccess == .blocked, !isUSBConnectionAvailable, !isMirroring else { return false }
+        if Self.shouldSurfaceLocalNetworkError(
             isUSBConnectionAvailable: isUSBConnectionAvailable,
             isMirroring: isMirroring,
             currentErrorTitle: activeError?.title
-        ) else { return }
-        reportError(
-            Self.localNetworkBlockedErrorTitle,
-            "Phone Relay can’t reach your phone over Wi-Fi — every connection returns “No route to host”, which is usually macOS blocking Local Network access. Turn on Phone Relay in System Settings › Privacy & Security › Local Network and it will reconnect automatically, or connect the phone with USB."
-        )
+        ) {
+            reportError(Self.localNetworkBlockedErrorTitle, Self.localNetworkRecommendedFix)
+        }
+        return true
     }
 
     /// Surface the Local Network error only when Wi-Fi is the sole path (no USB
@@ -4369,10 +4447,9 @@ extension AppModel {
                       !self.isMirroring, self.mirrorSession == nil,
                       self.mirrorLaunchTask == nil else { return }
                 Logger.log("Manual ADB connect to \(address) failed with only 'No route to host'; restarting adb server once before surfacing failure.")
-                await Task.detached(priority: .userInitiated) {
-                    _ = adb.run(["kill-server"], timeout: 3)
-                }.value
-                await adb.ensureServerStarted()
+                let restarted = await adb.restartServer()
+                guard !Task.isCancelled, self.mirrorStartGeneration == generation else { return }
+                if !restarted { Logger.local("Manual Wi-Fi repair failed to restart ADB. Checking the route directly.") }
                 result = await Self.connectToRememberedWirelessReadiness(
                     adb: adb,
                     savedAddress: address,
@@ -4399,11 +4476,12 @@ extension AppModel {
                 self.isAwaitingReconnect = false
                 self.transportIntent = .automatic
                 if result.sawNoRouteToHost {
-                    self.presentLocalNetworkPermissionHint()
-                    self.reportError(
-                        "Local Network may be blocked",
-                        "Could not reach \(address) after restarting adb. Allow Phone Relay in System Settings > Privacy & Security > Local Network, then try again."
-                    )
+                    if !self.presentLocalNetworkPermissionHint() {
+                        self.reportError(
+                            Self.wifiConnectionNotReadyErrorTitle,
+                            "The phone didn't respond. Check that both devices are on the same Wi-Fi and the phone's address is current."
+                        )
+                    }
                     self.showConnectionWindow(startsQRCodePairing: false)
                     return
                 }

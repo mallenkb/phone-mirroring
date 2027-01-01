@@ -2,7 +2,6 @@ import SwiftUI
 import AppKit
 import Foundation
 import Darwin
-import Network
 import UserNotifications
 import AVFoundation
 
@@ -70,6 +69,15 @@ enum MirrorChromeStyle: String, CaseIterable, Identifiable {
     }
 }
 
+enum MirrorCornerStyle: String, Sendable {
+    case matchDevice
+    case classic
+
+    init(storedValue: Any?) {
+        self = (storedValue as? String).flatMap(Self.init(rawValue:)) ?? .matchDevice
+    }
+}
+
 enum ScreenRecordingTouchSize: String, CaseIterable, Identifiable, Sendable {
     case small
     case medium
@@ -119,7 +127,6 @@ enum ScreenRecordingTouchSize: String, CaseIterable, Identifiable, Sendable {
 final class AppModel: ObservableObject {
     typealias NotificationAuthorizationRequester = (@escaping (Bool, Error?) -> Void) -> Void
     typealias NotificationSettingsOpener = () -> Void
-    typealias LocalNetworkPermissionPrompter = (@escaping (Bool) -> Void) -> Void
 
     struct ScreenRecordingTouchEvent: Sendable, Equatable {
         let normalizedX: Double
@@ -145,7 +152,7 @@ final class AppModel: ObservableObject {
     nonisolated static let notificationPermissionReason =
         "Turn on notifications if you want Phone Relay to show unread notifications from your device on this Mac."
     nonisolated static let localNetworkRecommendedFix =
-        "Allow Local Network in macOS Settings, or connect the phone over USB."
+        "Turn on Phone Relay in System Settings > Privacy & Security > Local Network, or connect by USB."
     /// Sentinel for the healthy state — the connection-health view hides the
     /// "Next recommended fix" row entirely when this is the recommendation.
     nonisolated static let noActionNeededRecommendedFix =
@@ -163,6 +170,7 @@ final class AppModel: ObservableObject {
     nonisolated static let mirrorScrollFeelDefaultsKey = "MirrorBehavior.scrollFeel"
     nonisolated static let mirrorChromeBarVisibilityDefaultsKey = "MirrorBehavior.chromeBarVisibility"
     nonisolated static let mirrorChromeStyleDefaultsKey = "MirrorBehavior.chromeStyle"
+    nonisolated static let mirrorCornerStyleDefaultsKey = "MirrorBehavior.cornerStyle"
     nonisolated static let mirrorAlwaysOnTopDefaultsKey = "MirrorBehavior.alwaysOnTopEnabled"
     nonisolated static let mirrorProfileDefaultsKey = "MirrorQuality.profile"
     nonisolated static let legacyWirelessCompatibilityDefaultsKey = "Connection.allowLegacyADBWireless"
@@ -395,6 +403,16 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(mirrorChromeStyle.rawValue, forKey: Self.mirrorChromeStyleDefaultsKey)
         }
     }
+    @Published var mirrorCornerStyle = MirrorCornerStyle(
+        storedValue: UserDefaults.standard.object(forKey: AppModel.mirrorCornerStyleDefaultsKey)
+    ) {
+        didSet {
+            UserDefaults.standard.set(mirrorCornerStyle.rawValue, forKey: Self.mirrorCornerStyleDefaultsKey)
+        }
+    }
+    /// In memory only. Recheck on every new stream, even with a cached match.
+    var mirrorGeometryByPhone: [String: MirrorDisplayGeometry] = [:]
+
     /// Mirrors Android notifications into macOS Notification Center by polling
     /// `dumpsys notification` over adb — no companion app on the phone. Off by
     /// default, and disabled automatically if macOS notification permission is
@@ -456,7 +474,8 @@ final class AppModel: ObservableObject {
     @Published var knownNotificationApps: [NotificationAppInfo] =
         AppModel.loadKnownNotificationApps()
 
-    @Published private(set) var localNetworkPermissionGrantedForOnboarding = false
+    /// The app's discovery permission is independent of adb connectivity.
+    @Published private(set) var localNetworkAccess: LocalNetworkAccess = .checking
     @Published private(set) var isAwaitingLocalNetworkSettingsReturn = false
     @Published private(set) var notificationPermissionGrantedForOnboarding = false
     @Published var latestAuthorizedADBDevices: [AuthorizedADBDevice] = []
@@ -592,6 +611,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    @Published var tapPhoneToWake: Bool =
+        (UserDefaults.standard.object(forKey: "MirrorBehavior.tapPhoneToWake") as? Bool) ?? true {
+        didSet {
+            guard oldValue != tapPhoneToWake else { return }
+            UserDefaults.standard.set(tapPhoneToWake, forKey: "MirrorBehavior.tapPhoneToWake")
+            mirrorSession?.updateWakeInputMonitor()
+        }
+    }
+
     /// Last failure worth showing the user (mirroring/pairing/adb problems).
     @Published var activeError: UserFacingError?
     /// Why the most recent background connect work stopped (typed, timestamped).
@@ -700,8 +728,7 @@ final class AppModel: ObservableObject {
     /// Everything the redacted diagnostics bundle needs, gathered on the
     /// main actor; the blocking zip write runs in the caller's task.
     func diagnosticsBundleContents() -> DiagnosticsBundleService.Contents {
-        let logText = (try? String(contentsOf: Logger.logURL, encoding: .utf8))
-            ?? "(log unavailable)"
+        let logText = Logger.logSnapshot() ?? "(log unavailable)"
         let snapshot = connectionHealthSnapshot
         var lines: [String] = []
         for item in [
@@ -739,11 +766,11 @@ final class AppModel: ObservableObject {
     /// Reveals the rolling diagnostic log in Finder so the user can inspect or
     /// share it when something goes wrong.
     func revealLogFile() {
-        let url = Logger.logURL
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
+        guard Logger.prepareLogForViewing() else {
+            reportError("Can't open the log", "Check that Phone Relay can write to your Library/Logs folder.")
+            return
         }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+        NSWorkspace.shared.activateFileViewerSelecting([Logger.logURL])
     }
 
     /// Maps a thrown mirror/host error to a friendly, actionable sentence.
@@ -861,14 +888,13 @@ final class AppModel: ObservableObject {
     private lazy var notificationForwarder = NotificationForwarder(model: self)
     private let notificationAuthorizationRequester: NotificationAuthorizationRequester
     private let notificationSettingsOpener: NotificationSettingsOpener
-    private let localNetworkPermissionPrompter: LocalNetworkPermissionPrompter
+    private let localNetworkMonitor: BonjourServiceMonitor?
     let backgroundServicesEnabled: Bool
     var isShuttingDown = false
     private var isRequestingNotificationAuthorization = false
     private(set) var notificationAuthorizationRecheck: Task<Void, Never>?
     let connectionCoordinator = ConnectionCoordinator()
     var explicitDeviceSetupRequired = false
-    var hasShownLocalNetworkPermissionHint = false
     var hasShownUSBAuthorizationHint = false
     var foregroundLaunchPresentationActive = false
     var foregroundLaunchPresentationStartedAt: Date?
@@ -1189,7 +1215,7 @@ final class AppModel: ObservableObject {
             hasUnauthorizedUSBDevice: latestHasUnauthorizedUSBDevice,
             authorizedDevices: latestAuthorizedADBDevices,
             discoveredPhones: discoveredPhones,
-            localNetworkPermissionGranted: localNetworkPermissionGrantedForOnboarding,
+            localNetworkAccess: localNetworkAccess,
             adbStatusText: latestADBStatusText,
             reconnectAttemptCount: reconnectAttemptCount,
             activeErrorMessage: activeError?.message,
@@ -1225,12 +1251,12 @@ final class AppModel: ObservableObject {
         store: PairedPhoneStore = PairedPhoneStore(),
         notificationAuthorizationRequester: @escaping NotificationAuthorizationRequester = AppModel.requestNotificationAuthorization,
         notificationSettingsOpener: @escaping NotificationSettingsOpener = AppModel.openSystemNotificationSettings,
-        localNetworkPermissionPrompter: @escaping LocalNetworkPermissionPrompter = AppModel.promptForLocalNetworkPermission
+        localNetworkMonitor: BonjourServiceMonitor? = nil
     ) {
         self.store = store
         self.notificationAuthorizationRequester = notificationAuthorizationRequester
         self.notificationSettingsOpener = notificationSettingsOpener
-        self.localNetworkPermissionPrompter = localNetworkPermissionPrompter
+        self.localNetworkMonitor = localNetworkMonitor ?? (startBackgroundServices ? .shared : nil)
         self.backgroundServicesEnabled = startBackgroundServices
         DiagnosticsService.shared.configure()
         DiagnosticsService.shared.capture(.appLaunched)
@@ -1245,6 +1271,9 @@ final class AppModel: ObservableObject {
             clearExplicitDeviceSetupRequirement()
             select(record: mostRecentRecord)
         }
+
+        connectionCoordinator.progressWillChange = { [weak self] in self?.objectWillChange.send() }
+        followLocalNetworkAccess()
 
         guard backgroundServicesEnabled else { return }
 
@@ -1372,19 +1401,48 @@ final class AppModel: ObservableObject {
     }
 
     func refreshLocalNetworkPermissionAfterSettingsReturn() {
-        guard isAwaitingLocalNetworkSettingsReturn else { return }
+        guard isAwaitingLocalNetworkSettingsReturn else {
+            // The user may have changed the switch without using our button.
+            if localNetworkAccess != .allowed { recheckLocalNetworkAccess() }
+            return
+        }
         isAwaitingLocalNetworkSettingsReturn = false
-        requestLocalNetworkPermissionFromOnboarding()
+        recheckLocalNetworkAccess(refreshAll: true)
         scanADBDevices()
     }
 
-    func requestLocalNetworkPermissionFromOnboarding() {
-        localNetworkPermissionPrompter { [weak self] granted in
-            Task { @MainActor [weak self] in
-                self?.localNetworkPermissionGrantedForOnboarding = granted
+    func recheckLocalNetworkAccess(refreshAll: Bool = false) {
+        localNetworkMonitor?.recheckLocalNetworkAccess(refreshAll: refreshAll)
+    }
+
+    private func followLocalNetworkAccess() {
+        guard let localNetworkMonitor else { return }
+        // Read the value on the main actor, so a late task can't publish an
+        // older answer over a newer one.
+        localNetworkMonitor.observeLocalNetworkAccess { [weak self] in
+            Task { @MainActor [weak self] in self?.updateLocalNetworkSearchAccess() }
+        }
+        updateLocalNetworkSearchAccess()
+    }
+
+    private func updateLocalNetworkSearchAccess() {
+        guard let access = localNetworkMonitor?.localNetworkAccess,
+              access != localNetworkAccess else { return }
+        let previous = localNetworkAccess
+        localNetworkAccess = access
+        Logger.local("Local Network previous=\(previous.rawValue) current=\(access.rawValue)")
+        if access == .blocked {
+            noteConnectionStall(.localNetworkDenied, detail: Self.localNetworkRecommendedFix)
+        } else if access == .allowed {
+            if activeError?.title == Self.localNetworkBlockedErrorTitle { dismissError() }
+            if lastConnectionStall?.reason == .localNetworkDenied { clearConnectionStall() }
+            if previous == .blocked && backgroundServicesEnabled {
+                nudgeAutoReconnectAfterSystemEvent(reason: "Local Network access restored")
             }
         }
     }
+
+    var isLocalNetworkAllowed: Bool { localNetworkAccess == .allowed }
 
     private nonisolated static func openSystemNotificationSettings() {
         let bundleIdentifier = Bundle.main.bundleIdentifier ?? "com.mallenkb.PhoneRelay"
@@ -1397,43 +1455,6 @@ final class AppModel: ObservableObject {
 
     nonisolated static func notificationSettingsURL(bundleIdentifier: String) -> URL {
         URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(bundleIdentifier)")!
-    }
-
-    private nonisolated static func promptForLocalNetworkPermission(completion: @escaping (Bool) -> Void) {
-        let parameters = NWParameters.tcp
-        let browser = NWBrowser(
-            for: .bonjour(type: "_adb-tls-connect._tcp", domain: nil),
-            using: parameters
-        )
-        let queue = DispatchQueue(label: "PhoneRelay.local-network-permission")
-        let once = OneShotCallback()
-
-        browser.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                once.run {
-                    browser.cancel()
-                    completion(true)
-                }
-            case .failed, .waiting:
-                once.run {
-                    browser.cancel()
-                    completion(false)
-                }
-            case .cancelled:
-                break
-            default:
-                break
-            }
-        }
-
-        browser.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + 2) {
-            once.run {
-                browser.cancel()
-                completion(false)
-            }
-        }
     }
 
     deinit {
@@ -1867,7 +1888,8 @@ final class AppModel: ObservableObject {
                         live: live,
                         authorizedAddress: nil,
                         includeSavedAddress: true,
-                        attempts: 1
+                        attempts: 1,
+                        ownsPairingState: true
                     )
                     if let connectedAddress = result.connectedAddress {
                         await self.finishManualReconnect(
@@ -1900,7 +1922,8 @@ final class AppModel: ObservableObject {
                         live: phone,
                         authorizedAddress: nil,
                         includeSavedAddress: false,
-                        attempts: 1
+                        attempts: 1,
+                        ownsPairingState: true
                     )
                     if let connectedAddress = result.connectedAddress {
                         await self.finishManualReconnect(
@@ -2122,6 +2145,10 @@ final class AppModel: ObservableObject {
     /// mirroring keeps running either way).
     func togglePhoneScreenPower() {
         mirrorSession?.toggleDeviceScreenPower()
+    }
+
+    var phoneScreenMenuTitle: String {
+        mirrorSession?.isDeviceScreenDark == true ? "Turn Phone Screen On" : "Turn Phone Screen Off"
     }
 
     func togglePresentationMode() {

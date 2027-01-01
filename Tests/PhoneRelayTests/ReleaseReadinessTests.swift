@@ -11,8 +11,9 @@ final class ReleaseReadinessTests: XCTestCase {
         )
 
         let entries = manifest.split(whereSeparator: \.isNewline)
-        // adb, scrcpy-server, and the bundled Phone Relay Helper APK.
-        XCTAssertEqual(entries.count, 3)
+        // adb, scrcpy-server, the bundled helper APK and the display reader.
+        XCTAssertEqual(entries.count, 4)
+        XCTAssertTrue(entries.contains { $0.hasSuffix("Sources/PhoneRelay/Resources/DisplayGeometry.jar") })
         XCTAssertTrue(entries.contains { $0.hasSuffix("Sources/PhoneRelay/Resources/PhoneRelayHelper.apk") })
         for entry in entries {
             let fields = entry.split(maxSplits: 1, whereSeparator: \.isWhitespace)

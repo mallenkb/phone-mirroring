@@ -137,20 +137,32 @@ of these on purpose, update this file in the same commit.
    daemon once from the signed app while quiescent, and retries inside the same
    budget. Every Phone Relay ADB process uses private server port 5038, so a
    shell or Android Studio daemon on the default port 5037 cannot take ownership
-   of the app's transports or Local Network attribution. If manual recovery is
+   of the app's transports or Local Network attribution. The private port does
+   not stop a tool that asks for 5038 by name. On 2027-01-01 a Codex session ran
+   the bundled adb with `-P 5038` while Phone Relay was closed, and the server it
+   started blocked every Wi-Fi connect after launch. So Phone Relay marks the
+   environment of every adb process it launches (`ADBServerOwner.markerName`),
+   and a server without the mark is restarted in two places: inside the first
+   warm-up of each launch, before any adb command, and after a saved-phone dial
+   where every connect returned "No route to host". The second one needs no
+   successful TCP probe, respects the recovery cooldown, and then dials the
+   encrypted address and port 5555 again, because a blocked server fails both.
+   Neither runs while this app has a mirror, a mirror launch or a pairing, or
+   while another copy of Phone Relay is running. If manual recovery is
    ever required, stop the app-owned daemon through Phone Relay and let its
    poller respawn it. Never diagnose the app by starting another client against
    port 5038; use the log file.
 
-9. **Instant "No route to host" on every connect while phone→Mac pings work
-   is a permission/attribution problem, not a network problem.** Check the
-   daemon's spawner and the Local Network TCC state before touching any
-   handoff code. Stale TCC rows keyed to old signatures show toggled-ON
-   while silently denying; flipping them does nothing. First allow the
-   quiescent app-owned daemon restart above to run. Only if an app-owned
-   daemon still shows the same reachable-port/ADB-denied signature should a
-   developer reset `com.mallenkb.PhoneRelay`, relaunch the app, and approve a
-   fresh Local Network prompt.
+   For automatic owner replacement, inspect only the adb listener on the
+   private port. Check its identity again after acquiring the command lock.
+   Skip the restart when ownership is uncertain or changes. A successful
+   restart and a valid device list confirm that adb responds. Confirm the
+   phone connection separately through the shell and identity checks.
+
+9. **"No route to host" alone cannot establish a permission denial.** The
+   phone may be away or its address may have changed. When a TCP probe
+   succeeds but adb cannot connect, try guarded daemon recovery. Only an
+   explicit macOS policy denial warrants directing the user to Settings.
 
 9a. **The app process and its child processes can get different Local
     Network verdicts.** Observed 2026-10-04: in-process `NWBrowser` got
@@ -162,6 +174,12 @@ of these on purpose, update this file in the same commit.
     browser is recreated every 60s while discovery falls back to `adb mdns`.
     A sweep that silently failed this way used to park the phone as
     "listener missing".
+
+    Settings and setup use the same discovery status. A denial from any
+    monitored service persists until that service recovers. A working adb
+    connection cannot override a Bonjour denial. Losing Wi-Fi preserves the
+    previous decision. When there is no decision, users may retry the check
+    or continue setup with USB.
 
 9b. **The app's adb daemon uses the native macOS USB backend
     (`ADB_LIBUSB=0`).** The libusb backend resets the phone's USB device when
@@ -258,6 +276,21 @@ of these on purpose, update this file in the same commit.
 18. **Screen-off on the S906B:** the client must not auto-send
     display-power-OFF at session start — it aborts the server on this
     device. The 30s screen-off setting uses the safe control-message path.
+
+18a. **A dark display is not a sleeping phone.** Screen-off turns off only the
+    panel; Android stays awake and unlocked. ⌘L must turn it back on
+    (`PhoneScreenPower`): send display-power-ON first, then `WAKEUP`, because
+    the server turns the panel off again 200 ms after a wake key while it still
+    holds it off. Between 1.0.9 and 1.0.48 ⌘L only ever sent OFF.
+    Only an explicit screen-on command from the Mac sends a wake key. A
+    physical power press releases the display override and leaves sleep
+    and locking to Android. If enabled, tapping the phone also releases
+    the override. Resume the idle timer when the user returns to the mirror.
+
+    The wake monitor runs only while Phone Relay holds the display off.
+    Filter input on Android. Only the fixed touch and power signals may
+    cross the adb connection. Retry interrupted listeners with capped
+    backoff and resume promptly when the regular status probe recovers.
 
 ## Build, tests, releases
 

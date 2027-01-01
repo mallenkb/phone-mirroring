@@ -21,7 +21,7 @@ enum KeyboardShortcutsCatalog {
         ]),
         ("Phone controls", [
             ShortcutReference(keys: "⌘H", action: "Home"),
-            ShortcutReference(keys: "⌘L", action: "Turn phone screen off"),
+            ShortcutReference(keys: "⌘L", action: "Turn phone screen off or on"),
             ShortcutReference(keys: "⌘[", action: "Back"),
             ShortcutReference(keys: "⌘]", action: "Recent apps"),
             ShortcutReference(keys: "⇧⌘S", action: "Take a screenshot"),

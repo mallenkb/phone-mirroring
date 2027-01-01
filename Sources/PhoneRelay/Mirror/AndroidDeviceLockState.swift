@@ -23,8 +23,14 @@ struct AndroidDeviceLockStateProbe {
         return arguments
     }
 
-    nonisolated static func parse(_ output: String) -> AndroidDeviceLockState {
-        let fields = output
+    struct Reading: Equatable {
+        var lock: AndroidDeviceLockState
+        /// nil when the phone did not say.
+        var isAsleep: Bool?
+    }
+
+    private nonisolated static func normalizedFields(_ output: String) -> [String] {
+        output
             .split(whereSeparator: \Character.isNewline)
             .map { line in
                 line
@@ -32,6 +38,22 @@ struct AndroidDeviceLockStateProbe {
                     .replacingOccurrences(of: " ", with: "")
                     .lowercased()
             }
+    }
+
+    /// Android stays "awake" while only the display is off, so this is true
+    /// only when the phone itself went to sleep.
+    nonisolated static func parseIsAsleep(_ output: String) -> Bool? {
+        let key = "interactivestate=interactive_state_"
+        guard let field = normalizedFields(output).first(where: { $0.hasPrefix(key) }) else { return nil }
+        switch field.dropFirst(key.count) {
+        case "sleep", "going_to_sleep": return true
+        case "awake", "waking": return false
+        default: return nil
+        }
+    }
+
+    nonisolated static func parse(_ output: String) -> AndroidDeviceLockState {
+        let fields = normalizedFields(output)
 
         // Prefer KeyguardStateMonitor's value when available. Samsung and
         // AOSP builds both expose this field, while nearby fields such as
@@ -51,11 +73,11 @@ struct AndroidDeviceLockStateProbe {
         return .unknown
     }
 
-    nonisolated static func currentState(serial: String?) async -> AndroidDeviceLockState {
+    nonisolated static func currentReading(serial: String?) async -> Reading {
         let arguments = adbArguments(serial: serial)
         return await Task.detached(priority: .utility) {
             let output = Tooling.run("adb", arguments: arguments, timeout: 2)
-            return parse(output)
+            return Reading(lock: parse(output), isAsleep: parseIsAsleep(output))
         }.value
     }
 }

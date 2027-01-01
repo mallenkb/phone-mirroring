@@ -155,6 +155,20 @@ final class DiagnosticsService {
     }
 
     func capture(_ event: DiagnosticsEvent, properties: [String: Any] = [:]) {
+        // This local record is independent of the sharing preference. Never
+        // serialize the properties dictionary, session IDs, or arbitrary text.
+        var fields = [event.rawValue]
+        if let transport = properties["transport"] as? String, ["wifi", "usb"].contains(transport) {
+            fields.append("transport=\(transport)")
+        }
+        if let reason = properties["failure_reason"] as? String,
+           let failure = DiagnosticsFailureReason(rawValue: reason) {
+            fields.append("reason=\(failure.rawValue)")
+        }
+        for key in ["attempt_number", "duration_ms"] {
+            if let value = properties[key] as? Int { fields.append("\(key)=\(value)") }
+        }
+        Logger.local(fields.joined(separator: " "))
         configure()
         guard isEnabled else { return }
         PostHogSDK.shared.capture(event.rawValue, properties: sanitizedProperties(properties))

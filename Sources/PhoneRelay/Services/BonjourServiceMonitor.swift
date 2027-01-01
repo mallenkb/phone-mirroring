@@ -1,6 +1,15 @@
 import Foundation
 import Network
 
+/// Whether macOS lets Phone Relay use the local network.
+enum LocalNetworkAccess: String, Equatable, Sendable {
+    /// macOS has not answered yet.
+    case checking
+    case unavailable
+    case allowed
+    case blocked
+}
+
 /// Persistent Bonjour browsers for the adb service types. Replaces the
 /// spawn-and-kill `dns-sd -B` sweeps: the browsers stay subscribed, so macOS
 /// pushes add/remove events the instant a phone starts or stops advertising,
@@ -69,6 +78,41 @@ final class BonjourServiceMonitor: @unchecked Sendable {
     /// callers drop to the legacy dns-sd sweep until the browsers recover.
     private var readyTypes: Set<String> = []
     private var servicesByType: [String: Set<String>] = [:]
+    /// The last answer macOS gave. Losing Wi-Fi is not an answer about the
+    /// permission, so only a running or a refused search changes it.
+    private var access: LocalNetworkAccess = .checking
+    private var accessObserver: (@Sendable () -> Void)?
+
+    var localNetworkAccess: LocalNetworkAccess {
+        lock.withLock { access }
+    }
+
+    /// Called on any thread after `localNetworkAccess` changes.
+    func observeLocalNetworkAccess(_ observer: @escaping @Sendable () -> Void) {
+        lock.withLock { accessObserver = observer }
+    }
+
+    /// Call with `lock` held. Returns the observer to call after unlocking.
+    private func recordAccess(_ newValue: LocalNetworkAccess) -> (@Sendable () -> Void)? {
+        guard access != newValue else { return nil }
+        access = newValue
+        return accessObserver
+    }
+
+    /// Asks macOS again now instead of waiting for the next timed restart.
+    /// There is no deadline: the answer arrives through the observer.
+    func recheckLocalNetworkAccess(refreshAll: Bool = false) {
+        if startIfNeeded() { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            let waiting = self.lock.withLock {
+                Self.serviceTypes.filter {
+                    refreshAll || self.unavailableTypes.contains($0)
+                }
+            }
+            waiting.forEach(self.restartBrowser)
+        }
+    }
 
     /// Whether the browser set can be trusted to answer for *all* service
     /// types. Split out from `currentServices()` so the rule is testable
@@ -120,11 +164,12 @@ final class BonjourServiceMonitor: @unchecked Sendable {
         return false
     }
 
-    private func startIfNeeded() {
+    @discardableResult
+    private func startIfNeeded() -> Bool {
         lock.lock()
         if started {
             lock.unlock()
-            return
+            return false
         }
         started = true
         lock.unlock()
@@ -132,6 +177,7 @@ final class BonjourServiceMonitor: @unchecked Sendable {
         for type in Self.serviceTypes {
             startBrowser(type: type)
         }
+        return true
     }
 
     private func startBrowser(type: String) {
@@ -153,8 +199,9 @@ final class BonjourServiceMonitor: @unchecked Sendable {
                 self.failedTypes.insert(type)
                 self.unavailableTypes.insert(type)
                 self.readyTypes.remove(type)
-                self.policyDeniedTypes.remove(type)
+                let changed = self.recordUnavailable(type: type, error: error)
                 self.lock.unlock()
+                changed?()
                 ADBController.notifyDiscoveryObservers()
                 self.scheduleRestart(type: type)
                 Logger.log("Bonjour monitor browser failed type=\(type) error=\(error)")
@@ -163,7 +210,10 @@ final class BonjourServiceMonitor: @unchecked Sendable {
                 self.failedTypes.remove(type)
                 self.unavailableTypes.remove(type)
                 self.readyTypes.insert(type)
+                // Other services becoming ready cannot clear a refusal.
+                let accessChanged = self.policyDeniedTypes.isEmpty ? self.recordAccess(.allowed) : nil
                 self.lock.unlock()
+                accessChanged?()
                 ADBController.notifyDiscoveryObservers()
                 if recovered {
                     Logger.log("Bonjour monitor browser ready type=\(type) after Local Network denial")
@@ -175,10 +225,9 @@ final class BonjourServiceMonitor: @unchecked Sendable {
                 self.unavailableTypes.insert(type)
                 self.readyTypes.remove(type)
                 let denied = Self.isPolicyDenial(error)
-                if denied {
-                    self.policyDeniedTypes.insert(type)
-                }
+                let accessChanged = self.recordUnavailable(type: type, error: error)
                 self.lock.unlock()
+                accessChanged?()
                 ADBController.notifyDiscoveryObservers()
                 Logger.log("Bonjour monitor browser waiting type=\(type) error=\(error)")
                 if denied {
@@ -200,6 +249,16 @@ final class BonjourServiceMonitor: @unchecked Sendable {
         launchBrowser(type, browser, queue)
     }
 
+    /// Called with the lock held. Losing the interface preserves a previous
+    /// decision. Only policy denials can produce a settings warning.
+    private func recordUnavailable(type: String, error: NWError) -> (@Sendable () -> Void)? {
+        if Self.isPolicyDenial(error) {
+            policyDeniedTypes.insert(type)
+            return recordAccess(.blocked)
+        }
+        return access == .checking ? recordAccess(.unavailable) : nil
+    }
+
     private func scheduleRestart(type: String) {
         lock.lock()
         guard !restartScheduledTypes.contains(type) else {
@@ -213,13 +272,21 @@ final class BonjourServiceMonitor: @unchecked Sendable {
             self.lock.lock()
             self.restartScheduledTypes.remove(type)
             let needsRestart = self.policyDeniedTypes.contains(type) || self.failedTypes.contains(type)
-            let old = needsRestart ? self.browsers.removeValue(forKey: type) : nil
-            if needsRestart { self.servicesByType.removeValue(forKey: type) }
             self.lock.unlock()
             guard needsRestart else { return }
-            old?.cancel()
-            self.startBrowser(type: type)
+            self.restartBrowser(type: type)
         }
+    }
+
+    /// Runs on `queue`, so two restarts never overlap.
+    private func restartBrowser(type: String) {
+        lock.lock()
+        let old = browsers.removeValue(forKey: type)
+        readyTypes.remove(type)
+        servicesByType.removeValue(forKey: type)
+        lock.unlock()
+        old?.cancel()
+        startBrowser(type: type)
     }
 
     private func apply(results: Set<NWBrowser.Result>, forType type: String, browser: NWBrowser) {

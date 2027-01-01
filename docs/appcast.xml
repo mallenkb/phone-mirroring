@@ -3,13 +3,13 @@
     <channel>
         <title>Phone Relay</title>
         <item>
-            <title>1.0.48</title>
-            <pubDate>Thu, 24 Dec 2026 11:14:36 +0000</pubDate>
-            <link>https://github.com/mallenkb/phone-mirroring/releases/tag/v1.0.48</link>
-            <sparkle:version>48</sparkle:version>
-            <sparkle:shortVersionString>1.0.48</sparkle:shortVersionString>
+            <title>1.0.49</title>
+            <pubDate>Fri, 01 Jan 2027 16:01:05 +0000</pubDate>
+            <link>https://github.com/mallenkb/phone-mirroring/releases/tag/v1.0.49</link>
+            <sparkle:version>49</sparkle:version>
+            <sparkle:shortVersionString>1.0.49</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.48/PhoneRelay-1.0.48-update.zip" length="20475713" type="application/octet-stream" sparkle:edSignature="sAlOAJMOZQEX8zLjfBt9zIt537PE4bMeWhyzZB3dy+k4iUteRQgPb28hnfN5UfGgEhVLnK+h6MYQh9XGIZ1XBQ=="/>
+            <enclosure url="https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.49/PhoneRelay-1.0.49-update.zip" length="20618168" type="application/octet-stream" sparkle:edSignature="KFnn8mWF/1yOfG9IlvAus+hyOAFK6wVPOWnZtBrsjiH0HIld43CHSuSR2x1KERIHP0qq/wjGNBs/8aSgJFcJAA=="/>
         </item>
     </channel>
 </rss>

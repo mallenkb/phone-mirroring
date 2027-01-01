@@ -246,7 +246,9 @@ extension AppModel {
                 candidates = orderedByReachability(candidates, reachable: reachable)
             }
         }
-        for candidate in candidates {
+        for (index, candidate) in candidates.enumerated() {
+            let route = isLegacyWirelessAddress(candidate) ? "legacy" : "wireless-debugging"
+            Logger.local("Wi-Fi candidate \(index + 1)/\(candidates.count) route=\(route) phase=start")
             let readiness = await waitForADBWirelessTargetReadiness(
                 adb: adb,
                 address: candidate,
@@ -263,19 +265,22 @@ extension AppModel {
             connectAttempts += readiness.connectAttempts
             noRouteToHostFailures += readiness.noRouteToHostFailures
             sawReachableNoRoute = sawReachableNoRoute || readiness.sawReachableNoRoute
+            Logger.local("Wi-Fi candidate \(index + 1)/\(candidates.count) route=\(route) shell_ready=\(readiness.isReady) dials=\(readiness.connectAttempts) no_route=\(readiness.noRouteToHostFailures)")
             guard readiness.isReady else { continue }
             var phoneSerial: String?
             if let expected {
                 switch await identifyPhone(at: candidate, expected: expected, adb: adb) {
                 case .same(let serial):
+                    Logger.local("Wi-Fi identity result=matched")
                     phoneSerial = serial
                 case .other:
+                    Logger.local("Wi-Fi identity result=mismatch")
                     otherPhoneAddresses.append(candidate)
                     await dropOtherPhone(at: candidate, adb: adb)
                     continue
                 case .unreadable:
                     forgetWirelessRouteVerification(candidate)
-                    Logger.log("Phone at \(candidate) stopped answering before it could be checked")
+                    Logger.local("Wi-Fi identity result=unreadable")
                     continue
                 }
             }
@@ -1106,10 +1111,12 @@ extension AppModel {
         let queue = DispatchQueue(label: "PhoneRelay.local-network-preflight")
         let completion = OneShotCallback()
 
-        Logger.log("Preflighting Local Network permission for \(address)")
+        Logger.local("Local Network preflight phase=start")
         await withCheckedContinuation { continuation in
-            let finish: @Sendable () -> Void = {
+            let finish: @Sendable (String) -> Void = { outcome in
                 completion.run {
+                    let denied = connection.currentPath?.unsatisfiedReason == .localNetworkDenied
+                    Logger.local("Local Network preflight result=\(outcome) explicit_denial=\(denied)")
                     connection.cancel()
                     continuation.resume()
                 }
@@ -1119,9 +1126,11 @@ extension AppModel {
                 switch state {
                 case .ready:
                     Self.hasVerifiedLocalNetworkAccess = true
-                    finish()
-                case .failed, .cancelled:
-                    finish()
+                    finish("ready")
+                case .failed:
+                    finish("failed")
+                case .cancelled:
+                    finish("cancelled")
                 default:
                     break
                 }
@@ -1130,7 +1139,7 @@ extension AppModel {
             connection.start(queue: queue)
             Task {
                 try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                finish()
+                finish("timeout")
             }
         }
     }
@@ -1341,8 +1350,8 @@ extension AppModel {
             if let tcpPortProbe {
                 let portAcceptsConnection = await tcpPortProbe(address)
                 portAcceptedThisAttempt = portAcceptsConnection
+                Logger.local("Wi-Fi probe attempt=\(attempt + 1)/\(attempts) accepted=\(portAcceptsConnection) cached_app_denial=\(LANProbe.isInProcessAccessDenied)")
                 if !portAcceptsConnection {
-                    Logger.log("ADB Wi-Fi handoff TCP probe attempt \(attempt + 1)/\(attempts) address=\(address) output=port not ready")
                     // A dead probe usually means a dead port, so skip the
                     // expensive `adb connect`. But a phone in Wi-Fi power-save
                     // can drop the short probe while adb would still get
@@ -1384,10 +1393,9 @@ extension AppModel {
                     ? "No route to host"
                     : "host adb protocol failure"
                 Logger.log("ADB Wi-Fi handoff connect saw \(reason) after TCP probe accepted \(address); restarting adb server once to clear stale daemon state.")
-                await Task.detached(priority: .userInitiated) {
-                    _ = adb.run(["kill-server"], timeout: 3)
-                }.value
-                await adb.ensureServerStarted()
+                if !(await adb.restartServer()) {
+                    Logger.local("Wi-Fi handoff could not restart ADB. Checking the route directly.")
+                }
             }
             connectAttempts += 1
             guard adbConnectSucceeded(connectOutput) else {

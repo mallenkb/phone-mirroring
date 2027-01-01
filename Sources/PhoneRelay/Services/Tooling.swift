@@ -18,7 +18,14 @@ enum Tooling {
     static func processEnvironment(for toolName: String) -> [String: String]? {
         guard toolName == "adb" else { return nil }
         var environment = ProcessInfo.processInfo.environment
+        // Inherited socket overrides would direct a restart at a different
+        // server than the private listener whose ownership we just checked.
+        environment.removeValue(forKey: "ADB_SERVER_SOCKET")
+        environment.removeValue(forKey: "ANDROID_ADB_SERVER_ADDRESS")
         environment["ANDROID_ADB_SERVER_PORT"] = privateADBServerPort
+        // A server keeps the environment it started with, so this shows later
+        // whether Phone Relay started it.
+        environment[ADBServerOwner.markerName] = "1"
         // Use adb's native macOS USB backend. The libusb backend resets the
         // phone's USB device when it claims it; a Galaxy S22 then re-enumerates,
         // the first read fails, and the server drops the transport and never
@@ -161,7 +168,8 @@ enum Tooling {
     static func runResult(
         _ name: String,
         arguments: [String],
-        timeout overrideTimeout: TimeInterval? = nil
+        timeout overrideTimeout: TimeInterval? = nil,
+        standardInput: FileHandle? = nil
     ) -> RunResult {
         if name == "adb" { ADBController.prepareDirectToolingCommand(arguments) }
         guard let path = toolPath(named: name) else {
@@ -176,6 +184,7 @@ enum Tooling {
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
         process.environment = processEnvironment(for: name)
+        if let standardInput { process.standardInput = standardInput }
         process.standardOutput = pipe
         process.standardError = pipe
 
@@ -369,6 +378,12 @@ enum Logger {
         )
     }()
 
+    /// File only. Never forward these entries to unified logging or analytics.
+    static func local(_ message: String) {
+        let line = singleLine(message)
+        queue.async { appendToFile(DiagnosticsBundleService.redact(line)) }
+    }
+
     static func log(_ message: String) {
         // Apply the format-independent baseline at ingestion too. Bundle
         // export performs another pass with paired-device identities, but IPs,
@@ -400,7 +415,10 @@ enum Logger {
 
     /// Block until every queued `log` write has hit disk. Test-only helper so a
     /// test can assert on the on-disk log right after calling `log`.
-    static func flushForTesting() {
+    static func flushForTesting() { flush() }
+
+    /// Drain pending file writes before a normal exit.
+    static func flush() {
         queue.sync {}
     }
 
@@ -408,14 +426,43 @@ enum Logger {
         value.replacingOccurrences(of: #"[\r\n\t]+"#, with: " ", options: .regularExpression)
     }
 
+    /// Also tighten logs created by older builds. Avoid following links or
+    /// changing permissions on a different user's file.
+    private static func openPrivateLog() -> FileHandle? {
+        let fd = Darwin.open(logURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_nlink == 1,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              (info.st_mode & 0o777) == 0o600 || fchmod(fd, 0o600) == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    static func prepareLogForViewing() -> Bool {
+        queue.sync {
+            guard let handle = openPrivateLog() else { return false }
+            try? handle.close()
+            return true
+        }
+    }
+
+    /// Read between writes so the export includes the latest event and can
+    /// never catch the file halfway through rotation.
+    static func logSnapshot() -> String? {
+        queue.sync {
+            guard let handle = openPrivateLog() else { return nil }
+            defer { try? handle.close() }
+            return String(data: handle.readDataToEndOfFile(), encoding: .utf8)
+        }
+    }
+
     private static func appendToFile(_ message: String) {
         let line = "[\(timestampFormatter.string(from: Date()))] \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: logURL.path) {
-            fm.createFile(atPath: logURL.path, contents: nil)
-        }
-        guard let handle = try? FileHandle(forUpdating: logURL) else { return }
+        guard let handle = openPrivateLog() else { return }
         defer { try? handle.close() }
         handle.seekToEndOfFile()
         handle.write(data)

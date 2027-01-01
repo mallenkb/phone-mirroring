@@ -181,7 +181,7 @@ final class MirrorInputTests: XCTestCase {
 }
 
 /// The phone's end of a scrcpy control connection, on this Mac.
-private final class FakeControlSocket: @unchecked Sendable {
+final class FakeControlSocket: @unchecked Sendable {
     let channel: ScrcpyControlChannel
     private let listener: NWListener
     private let lock = NSLock()

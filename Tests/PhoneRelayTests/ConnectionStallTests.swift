@@ -14,7 +14,7 @@ final class ConnectionStallTests: XCTestCase {
             hasUnauthorizedUSBDevice: false,
             authorizedDevices: [],
             discoveredPhones: [],
-            localNetworkPermissionGranted: true,
+            localNetworkAccess: .allowed,
             adbStatusText: "Running, no device",
             reconnectAttemptCount: 0,
             activeErrorMessage: nil,

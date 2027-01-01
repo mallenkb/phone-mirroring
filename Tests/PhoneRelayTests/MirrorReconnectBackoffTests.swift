@@ -1373,7 +1373,7 @@ final class MirrorReconnectBackoffTests: XCTestCase {
                 hasUnauthorizedUSBDevice: false,
                 hasAuthorizedUSB: false,
                 hasWiFiReachability: true,
-                localNetworkPermissionGranted: true,
+                localNetworkAccess: .allowed,
                 adbStatusText: "Running",
                 activeErrorMessage: nil
             ),
@@ -1391,7 +1391,7 @@ final class MirrorReconnectBackoffTests: XCTestCase {
                 hasUnauthorizedUSBDevice: false,
                 hasAuthorizedUSB: false,
                 hasWiFiReachability: true,
-                localNetworkPermissionGranted: false,
+                localNetworkAccess: .blocked,
                 adbStatusText: "Running",
                 activeErrorMessage: nil
             ),
@@ -2172,7 +2172,7 @@ final class MirrorReconnectBackoffTests: XCTestCase {
         XCTAssertEqual(AppModel.ConnectionPillState.noPhone.text, "No phone connected")
         XCTAssertEqual(AppModel.ConnectionPillState.actionNeeded.text, "Action needed")
         XCTAssertEqual(AppModel.ConnectionPillState.reconnecting.text, "Reconnecting")
-        XCTAssertEqual(AppModel.ConnectionPillState.waitingForPhone.text, "Retrying saved Wi-Fi")
+        XCTAssertEqual(AppModel.ConnectionPillState.waitingForPhone.text, "Waiting for phone")
         XCTAssertEqual(AppModel.ConnectionPillState.failed.text, "Connection failed")
     }
 
@@ -2201,7 +2201,7 @@ final class MirrorReconnectBackoffTests: XCTestCase {
     }
 
     @MainActor
-    func testConnectionPillTransitionsToWaitingExactlyAtThirtySecondPlateau() {
+    func testConnectionPillShowsWaitingBeforePlateauAndRepairWhileRestarting() {
         withoutExplicitDeviceSetupRequired {
             let record = PairedPhoneRecord(
                 id: "phone-a",
@@ -2223,11 +2223,15 @@ final class MirrorReconnectBackoffTests: XCTestCase {
                 failure: .temporarilyUnavailable
             )
             XCTAssertFalse(model.isAutomaticReconnectAtPlateau)
+            XCTAssertEqual(model.connectionPillState, .waitingForPhone)
+            let recovery = model.connectionCoordinator.beginADBDaemonRecovery()
+            XCTAssertEqual(model.connectionPillText, "Restoring connection…")
+            model.connectionCoordinator.finishADBDaemonRecovery(recovery)
 
             model.connectionCoordinator.automaticRetryStates[record.id]?.failureCount = 4
             XCTAssertTrue(model.isAutomaticReconnectAtPlateau)
             XCTAssertEqual(model.connectionPillState, .waitingForPhone)
-            XCTAssertEqual(model.connectionPillText, "Retrying saved Wi-Fi")
+            XCTAssertEqual(model.connectionPillText, "Waiting for phone")
         }
     }
 
@@ -2302,7 +2306,7 @@ final class MirrorReconnectBackoffTests: XCTestCase {
         XCTAssertEqual(
             AppModel.connectionPillText(
                 state: .actionNeeded,
-                activeErrorTitle: "Local Network may be blocked",
+                activeErrorTitle: AppModel.localNetworkBlockedErrorTitle,
                 hasUnauthorizedUSBDevice: false,
                 adbStatusText: "Running"
             ),

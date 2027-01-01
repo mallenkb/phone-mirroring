@@ -46,9 +46,9 @@ final class MirrorFramedChromeView: NSView {
     }
 
     let chromeBar: MirrorChromeBar
-    var phoneCornerRadius: CGFloat = MirrorContentWindowController.cornerRadius {
+    var phoneCorners = MirrorCornerRadii.uniform(MirrorContentWindowController.cornerRadius) {
         didSet {
-            guard phoneCornerRadius != oldValue else { return }
+            guard phoneCorners != oldValue else { return }
             needsLayout = true
         }
     }
@@ -146,7 +146,7 @@ final class MirrorFramedChromeView: NSView {
 
     /// Expanded top corner radius, a little tighter than the bottom corners.
     private var topCornerRadius: CGFloat {
-        (phoneCornerRadius + Self.rimWidth) * Self.topCornerScale
+        (phoneCorners.topRight + Self.rimWidth) * Self.topCornerScale
     }
 
     private func applyAppearance() {
@@ -169,32 +169,13 @@ final class MirrorFramedChromeView: NSView {
             width: max(0, bounds.width - rim * 2),
             height: max(0, bounds.height - rim - Self.headerHeight)
         )
-        let radius = phoneCornerRadius
-        guard expanded else {
-            return Self.roundedPath(phone, topRadius: radius, bottomRadius: radius)
-        }
-        return Self.roundedPath(
-            bounds,
-            topRadius: topCornerRadius,
-            bottomRadius: radius + rim
-        )
-    }
-
-    private static func roundedPath(_ rect: NSRect, topRadius: CGFloat, bottomRadius: CGFloat) -> CGPath {
-        let top = min(topRadius, rect.width / 2, rect.height / 2)
-        let bottom = min(bottomRadius, rect.width / 2, rect.height / 2)
-        let path = CGMutablePath()
-        path.move(to: CGPoint(x: rect.minX + bottom, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX - bottom, y: rect.minY))
-        path.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.minY), tangent2End: CGPoint(x: rect.maxX, y: rect.minY + bottom), radius: bottom)
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - top))
-        path.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.maxY), tangent2End: CGPoint(x: rect.maxX - top, y: rect.maxY), radius: top)
-        path.addLine(to: CGPoint(x: rect.minX + top, y: rect.maxY))
-        path.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.maxY), tangent2End: CGPoint(x: rect.minX, y: rect.maxY - top), radius: top)
-        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + bottom))
-        path.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.minY), tangent2End: CGPoint(x: rect.minX + bottom, y: rect.minY), radius: bottom)
-        path.closeSubpath()
-        return path
+        guard expanded else { return phoneCorners.path(in: phone) }
+        return MirrorCornerRadii(
+            topLeft: (phoneCorners.topLeft + rim) * Self.topCornerScale,
+            topRight: topCornerRadius,
+            bottomRight: phoneCorners.bottomRight + rim,
+            bottomLeft: phoneCorners.bottomLeft + rim
+        ).path(in: bounds)
     }
 
     var isExpandedForTesting: Bool { isExpanded }

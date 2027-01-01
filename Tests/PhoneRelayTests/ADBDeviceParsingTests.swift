@@ -134,7 +134,7 @@ final class ADBDeviceParsingTests: XCTestCase {
             hasUnauthorizedUSBDevice: true,
             authorizedDevices: [],
             discoveredPhones: [],
-            localNetworkPermissionGranted: false,
+            localNetworkAccess: .blocked,
             adbStatusText: "Waiting for authorization",
             reconnectAttemptCount: 0,
             activeErrorMessage: nil
@@ -142,6 +142,19 @@ final class ADBDeviceParsingTests: XCTestCase {
 
         XCTAssertEqual(snapshot.usbAuthorization.value, "Action needed")
         XCTAssertEqual(snapshot.recommendedFix, "Unlock the phone and tap Allow on the USB debugging prompt.")
+    }
+
+    func testDiscoveryDoesNotProveReachability() {
+        let phone = DiscoveredPhone(id: "fixture", address: "192.0.2.1:5555",
+                                    kind: .legacyTCPIP, lastSeen: Date())
+        let snapshot = AppModel.connectionHealthSnapshot(
+            selectedSerial: nil, selectedNetwork: "Wi-Fi", isSelectedDeviceOnline: false,
+            isActivelyConnecting: true, hasUnauthorizedUSBDevice: false, authorizedDevices: [],
+            discoveredPhones: [phone], localNetworkAccess: .allowed, adbStatusText: "Running, no device",
+            reconnectAttemptCount: 1, activeErrorMessage: nil
+        )
+        XCTAssertEqual(snapshot.wifiReachability.value, "Discovered")
+        XCTAssertEqual(snapshot.wifiReachability.level, .neutral)
     }
 
     func testConnectionHealthShowsOnlineWirelessTransport() {
@@ -160,7 +173,7 @@ final class ADBDeviceParsingTests: XCTestCase {
             hasUnauthorizedUSBDevice: false,
             authorizedDevices: [wireless],
             discoveredPhones: [],
-            localNetworkPermissionGranted: true,
+            localNetworkAccess: .allowed,
             adbStatusText: "Running",
             reconnectAttemptCount: 2,
             activeErrorMessage: nil
@@ -628,7 +641,7 @@ final class ADBDeviceParsingTests: XCTestCase {
             hasUnauthorizedUSBDevice: false,
             authorizedDevices: [usbDevice],
             discoveredPhones: [],
-            localNetworkPermissionGranted: true,
+            localNetworkAccess: .allowed,
             adbStatusText: "Running",
             reconnectAttemptCount: 0,
             activeErrorMessage: nil,
@@ -646,7 +659,7 @@ final class ADBDeviceParsingTests: XCTestCase {
             hasUnauthorizedUSBDevice: false,
             authorizedDevices: [usbDevice],
             discoveredPhones: [],
-            localNetworkPermissionGranted: true,
+            localNetworkAccess: .allowed,
             adbStatusText: "Running",
             reconnectAttemptCount: 0,
             activeErrorMessage: nil,
@@ -1094,7 +1107,7 @@ final class ADBDeviceParsingTests: XCTestCase {
     }
 
     @MainActor
-    func testManualADBTargetShowsLocalNetworkErrorWhenRestartRetryStillHasNoRoute() async throws {
+    func testManualADBTargetShowsReachabilityErrorWithoutConfirmedDenial() async throws {
         let fake = try installFakeADB(script: """
         #!/bin/sh
         echo "$@" >> "$ADB_FAKE_LOG"
@@ -1121,8 +1134,8 @@ final class ADBDeviceParsingTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
 
-        XCTAssertEqual(model.activeError?.title, "Local Network may be blocked")
-        XCTAssertTrue(model.activeError?.message.contains("System Settings > Privacy & Security > Local Network") == true)
+        XCTAssertEqual(model.activeError?.title, AppModel.wifiConnectionNotReadyErrorTitle)
+        XCTAssertFalse(model.activeError?.message.contains("System Settings") == true)
         let calls = loggedCalls(fake.log)
         XCTAssertTrue(calls.contains("kill-server"))
         XCTAssertGreaterThanOrEqual(calls.filter { $0 == "connect 192.0.2.44:5555" }.count, 4)

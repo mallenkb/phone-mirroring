@@ -897,22 +897,23 @@ struct FigmaMirrorExperienceView: View {
         let isConnecting = state == .connecting || state == .reconnecting
         let transportLabel = state == .online ? model.connectionTransportLabel : nil
         let visibleTransportLabel = transportLabel
-        let statusText = isConnecting
-            ? "Connecting to"
+        let restoring = state == .reconnecting && model.connectionCoordinator.adbDaemonRecoveryInFlight
+        let statusText = isConnecting && !restoring
+            ? (state == .reconnecting ? "Reconnecting to" : "Connecting to")
             : (visibleTransportLabel == nil
                 ? model.connectionPillText
                 : (model.isAutoReconnectSuppressedForManualDisconnect ? "Available via" : "Online via"))
         let isUSBPhoneNotFound = state == .actionNeeded
             && model.activeError?.title == AppModel.usbPhoneNotFoundErrorTitle
-        let deviceLabel = (state == .noPhone || isUSBPhoneNotFound) ? "" : model.connectionDeviceLabel
+        let hideDevice = state == .noPhone || isUSBPhoneNotFound || restoring || state == .waitingForPhone
+        let deviceLabel = hideDevice ? "" : model.connectionDeviceLabel
         let baseDeviceLabel = visibleTransportLabel.map { label in
             deviceLabel.isEmpty ? label : "\(label) · \(deviceLabel)"
         } ?? deviceLabel
         // The Local Network failure is fixable in one place, so make this pill a
         // shortcut straight there. Only this error state changes; every other pill
         // looks and behaves exactly as before.
-        let isLocalNetworkBlocked = state == .actionNeeded
-            && model.activeError?.title == AppModel.localNetworkBlockedErrorTitle
+        let isLocalNetworkBlocked = state == .actionNeeded && model.shouldOpenLocalNetworkSettings
         let visibleDeviceLabel = isLocalNetworkBlocked
             ? "Open Settings ›"
             : (isConnecting && !baseDeviceLabel.isEmpty ? "\(baseDeviceLabel)..." : baseDeviceLabel)
@@ -1173,7 +1174,7 @@ struct FirstRunOnboardingView: View {
 
     private var canContinue: Bool {
         AppModel.canCompleteFirstRunOnboarding(
-            hasLocalNetworkPermission: model.localNetworkPermissionGrantedForOnboarding,
+            hasLocalNetworkPermission: model.isLocalNetworkAllowed,
             hasNotificationPermission: model.notificationPermissionGrantedForOnboarding
         )
     }
@@ -1213,10 +1214,11 @@ struct FirstRunOnboardingView: View {
             guard newStep == .permissions, !hasAutoRequestedLocalNetwork else { return }
             hasAutoRequestedLocalNetwork = true
             // Fire the system prompt as the permission step lands so the dialog
-            // arrives with its on-screen explanation; the row's Allow button
-            // remains the manual retry path.
-            if !model.localNetworkPermissionGrantedForOnboarding {
-                model.requestLocalNetworkPermissionFromOnboarding()
+            // arrives with its on-screen explanation. macOS asks only once, so
+            // the row's button opens System Settings, and returning from there
+            // checks again.
+            if !model.isLocalNetworkAllowed {
+                model.recheckLocalNetworkAccess()
             }
         }
     }
@@ -1381,22 +1383,38 @@ struct FirstRunOnboardingView: View {
         .frame(width: innerWidth, alignment: .leading)
     }
 
+    private var networkPermissionDetail: String {
+        switch model.localNetworkAccess {
+        case .checking: return "Checking access. Choose Allow if macOS asks, or continue with USB."
+        case .unavailable: return "Connect to Wi-Fi and check again, or continue with USB."
+        case .blocked: return "Turn on Phone Relay in Privacy & Security > Local Network."
+        case .allowed: return AppModel.localNetworkPermissionReason
+        }
+    }
+
     private var permissionsContent: some View {
         VStack(alignment: .leading, spacing: 0) {
             stepTitle("Permissions for a better experience")
-            stepSubtitle("Local Network is required to continue. Notifications are optional and only used for forwarded phone alerts.")
+            stepSubtitle("Local Network lets Phone Relay find your phone over Wi-Fi. Notifications are optional.")
 
             VStack(alignment: .leading, spacing: 18) {
                 PermissionActionRow(
                     icon: "network",
                     title: "Local Network",
-                    detail: AppModel.localNetworkPermissionReason,
-                    actionTitle: model.localNetworkPermissionGrantedForOnboarding ? "Allowed" : "Allow",
+                    detail: networkPermissionDetail,
+                    actionTitle: model.isLocalNetworkAllowed ? "Allowed"
+                        : (model.localNetworkAccess == .blocked ? "Open Settings" : "Check again"),
                     tint: rowTint,
                     primaryText: primaryText,
                     secondaryText: secondaryText,
-                    isComplete: model.localNetworkPermissionGrantedForOnboarding,
-                    action: model.requestLocalNetworkPermissionFromOnboarding
+                    isComplete: model.isLocalNetworkAllowed,
+                    action: {
+                        if model.localNetworkAccess == .blocked {
+                            model.openLocalNetworkSettings()
+                        } else {
+                            model.recheckLocalNetworkAccess(refreshAll: true)
+                        }
+                    }
                 )
 
                 PermissionActionRow(
@@ -1510,15 +1528,20 @@ struct FirstRunOnboardingView: View {
 
                 Spacer()
 
-                Button("Continue") {
-                    guard canContinue else { return }
-                    step = .helper
+                if model.localNetworkAccess == .checking || model.localNetworkAccess == .unavailable {
+                    Button("Continue with USB") { step = .helper }
+                        .buttonStyle(OnboardingPillButtonStyle(kind: .primary, isDarkMode: isEffectiveDarkMode))
+                } else {
+                    Button("Continue") {
+                        guard canContinue else { return }
+                        step = .helper
+                    }
+                    .buttonStyle(OnboardingPillButtonStyle(kind: .primary, isDarkMode: isEffectiveDarkMode))
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canContinue)
+                    .opacity(canContinue ? 1 : 0.45)
+                    .help(canContinue ? "Continue" : "Allow Local Network to continue")
                 }
-                .buttonStyle(OnboardingPillButtonStyle(kind: .primary, isDarkMode: isEffectiveDarkMode))
-                .keyboardShortcut(.defaultAction)
-                .disabled(!canContinue)
-                .opacity(canContinue ? 1 : 0.45)
-                .help(canContinue ? "Continue" : "Allow Local Network to continue")
             case .helper:
                 Button {
                     step = .permissions

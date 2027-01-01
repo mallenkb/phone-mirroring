@@ -34,6 +34,8 @@ final class MirrorSession {
     private weak var model: AppModel?
     private weak var hostWindow: NSWindow?
     private let serial: String?
+    private let geometryPhoneID: String?
+    private var geometryTask: Task<Void, Never>?
     private let launchFrame: NSRect?
     private let scid: UInt32
     private let localPort: UInt16
@@ -64,6 +66,15 @@ final class MirrorSession {
     private var deviceLockMonitorTask: Task<Void, Never>?
     private var screenOffDeadline: Date?
     private var deviceLockState: AndroidDeviceLockState = .unknown
+    private var screenPower = PhoneScreenPower()
+    var isDeviceScreenDark: Bool { screenPower.isDark }
+    private var wakeInputMonitor: PhoneWakeInputMonitor?
+    private var wakeMonitorGeneration = 0
+    /// Off in tests so they never reach a real phone.
+    var watchesPhoneWakeInput = !Logger.isRunningUnderXCTest
+    /// Someone woke the phone by hand, so the idle timer waits until the
+    /// mirror is used again. Otherwise the display would go dark in their hand.
+    private(set) var isIdleTimerWaitingForMirrorUse = false
     private var firstFrameDeadlineTask: Task<Void, Never>?
 
     private var streamWidth: UInt32 = 0
@@ -95,6 +106,12 @@ final class MirrorSession {
         self.model = model
         self.hostWindow = hostWindow
         self.serial = serial
+        // The usual selected-record lookup can fall back to a shared model name.
+        // Reuse a shape only when this transport identifies one saved phone.
+        geometryPhoneID = serial.flatMap { target in
+            let matches = model.pairedPhones.filter { AppModel.recordMatchesSelectedADBSerial($0, selectedSerial: target) }
+            return matches.count == 1 ? matches.first?.id : nil
+        }
         self.launchFrame = launchFrame
         self.scid = UInt32.random(in: 1...UInt32(Int32.max))
         self.localPort = Self.allocatePort()
@@ -244,6 +261,8 @@ final class MirrorSession {
 
         startupTask?.cancel()
         startupTask = nil
+        geometryTask?.cancel()
+        geometryTask = nil
         let serverHost = serverHost
         let sessionEnded = onSessionEnded
         let finalWindowFrame = windowController?.window?.frame
@@ -257,6 +276,8 @@ final class MirrorSession {
         screenOffTask = nil
         deviceLockMonitorTask?.cancel()
         deviceLockMonitorTask = nil
+        wakeInputMonitor?.stop()
+        wakeInputMonitor = nil
         firstFrameDeadlineTask?.cancel()
         firstFrameDeadlineTask = nil
         screenOffDeadline = nil
@@ -430,17 +451,82 @@ final class MirrorSession {
         setDeviceScreenPower(.off, reason: reason)
     }
 
+    /// ⌘L controls the phone's display and never locks the phone.
     func toggleDeviceScreenPower() {
-        // Manual ⌘L should control the phone display, not lock the phone.
-        turnDeviceScreenOff(reason: "keyboard shortcut")
+        if screenPower.isDark {
+            turnDeviceScreenOn(reason: "keyboard shortcut")
+        } else {
+            turnDeviceScreenOff(reason: "keyboard shortcut")
+        }
+    }
+
+    func turnDeviceScreenOn(reason: String) {
+        guard setDeviceScreenPower(.normal, reason: reason) else { return }
+        // Order matters: while the server holds the display off, it turns it
+        // off again 200 ms after any wake key it is sent.
+        controlChannel?.sendKeyEvent(.wakeUp)
+        // The idle timer stops once it has fired, so start it again.
+        scheduleAutomaticScreenOffIfNeeded()
     }
 
     /// Logged so a session that ends right after a display-power change can be
     /// tied to it or ruled out (display-power OFF once aborted the scrcpy
     /// server on the S906B; INVARIANTS.md rule 18).
-    private func setDeviceScreenPower(_ mode: ScrcpyControlChannel.DisplayPowerMode, reason: String) {
+    @discardableResult
+    private func setDeviceScreenPower(_ mode: ScrcpyControlChannel.DisplayPowerMode, reason: String) -> Bool {
+        guard let controlChannel else { return false }
         Logger.log("MirrorSession sending display power=\(mode == .off ? "off" : "on") reason=\(reason)")
-        controlChannel?.sendDisplayPowerMode(mode)
+        let previous = screenPower
+        controlChannel.sendDisplayPowerMode(mode) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isStopping, !self.didStop else { return }
+                self.screenPower.restoreAfterFailedWrite(previous)
+                self.updateWakeInputMonitor()
+                Logger.local("Phone display command could not be sent")
+            }
+        }
+        switch mode {
+        case .off: screenPower.didTurnDisplayOff()
+        case .normal: screenPower.didTurnDisplayOn()
+        }
+        updateWakeInputMonitor()
+        return true
+    }
+
+    /// A settings change takes effect even while the phone is dark. Ignore
+    /// events already queued by a previous monitor or a previous dark period.
+    func updateWakeInputMonitor() {
+        let includeTouch = model?.tapPhoneToWake ?? true
+        let needed = watchesPhoneWakeInput && screenPower.isDisplayOff && !didStop && !isStopping
+        if let monitor = wakeInputMonitor {
+            if needed && monitor.includeTouch == includeTouch { return }
+            wakeMonitorGeneration &+= 1
+            monitor.stop()
+            wakeInputMonitor = nil
+        }
+        guard needed else { return }
+        let generation = wakeMonitorGeneration
+        let monitor = PhoneWakeInputMonitor(serial: serial, includeTouch: includeTouch) { [weak self] input in
+            Task { @MainActor in
+                guard let self, self.wakeMonitorGeneration == generation else { return }
+                self.phoneWasUsed(input)
+            }
+        }
+        wakeInputMonitor = monitor
+        monitor.start()
+    }
+
+    func phoneWasUsed(_ input: PhoneWakeInputMonitor.Input) {
+        guard screenPower.isDisplayOff, !didStop, !isStopping else { return }
+        guard input != .touch || model?.tapPhoneToWake != false else { return }
+        // Release scrcpy's display override. Only an explicit Mac command
+        // may synthesize WAKEUP. Android owns power presses and locking.
+        let reason = input == .touch ? "phone touched" : "phone power button"
+        guard setDeviceScreenPower(.normal, reason: reason) else { return }
+        screenOffTask?.cancel()
+        screenOffTask = nil
+        screenOffDeadline = nil
+        isIdleTimerWaitingForMirrorUse = true
     }
 
     func forwardPointerEvent(_ event: MirrorRenderView.PointerEvent,
@@ -505,15 +591,15 @@ final class MirrorSession {
     }
 
     func forwardKeyEvent(_ event: NSEvent) {
-        guard deviceLockState != .locked else { return }
-        if event.type == .keyDown,
-           Self.shortcutModifiers(of: event) == .command,
-           event.charactersIgnoringModifiers?.lowercased() == "l" {
-            guard controlChannel != nil, NSApp.isActive else { return }
+        // Before the lock check: a phone that went to sleep is usually locked,
+        // and this is how its screen comes back.
+        if Self.isMirrorCommandShortcut(event) {
+            guard !event.isARepeat, controlChannel != nil, NSApp.isActive else { return }
             recordMirrorActivity()
             toggleDeviceScreenPower()
             return
         }
+        guard deviceLockState != .locked else { return }
 
         guard let controlChannel, acceptsKeyboardInput, NSApp.isActive else { return }
         if event.type == .keyDown || event.type == .keyUp || event.type == .systemDefined {
@@ -628,6 +714,7 @@ final class MirrorSession {
         startDeviceLockMonitoringIfNeeded()
         controller.show()
         controller.setStreamSize(width: streamWidth, height: streamHeight)
+        refreshDisplayGeometry()
         controlChannel?.updateDeviceSize(width: streamWidth, height: streamHeight)
         notifyReadyToDisplay()
     }
@@ -672,7 +759,51 @@ final class MirrorSession {
         streamHeight = height
         Logger.log("MirrorSession resize: \(width)x\(height)")
         windowController?.setStreamSize(width: width, height: height)
+        refreshDisplayGeometry()
         controlChannel?.updateDeviceSize(width: width, height: height)
+    }
+
+    /// Run after the first picture and on Android stream changes, never on a
+    /// Mac window resize. A newer stream or a change to Classic cancels delivery.
+    func refreshDisplayGeometry() {
+        geometryTask?.cancel()
+        geometryTask = nil
+        guard !didStop, !isStopping, let windowController, let model else { return }
+        guard model.mirrorCornerStyle == .matchDevice, let serial, !serial.isEmpty else {
+            windowController.setDisplayGeometry(nil)
+            return
+        }
+        let stream = CGSize(width: Int(streamWidth), height: Int(streamHeight))
+        let cached = geometryPhoneID.flatMap { model.mirrorGeometryByPhone[$0] }
+        // A 180-degree turn can swap corners without changing the stream size.
+        let reuse = cached?.canReuse(for: stream) == true
+        windowController.setDisplayGeometry(reuse ? cached : nil)
+        guard !Logger.isRunningUnderXCTest else { return }
+        geometryTask = Task.detached(priority: .utility) { [weak self] in
+            // Coalesce rapid encoder restarts while rotating or folding.
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            guard let geometry = AndroidDisplayGeometry.read(serial: serial),
+                  geometry.matches(stream: stream) else {
+                if !Task.isCancelled {
+                    Logger.local(reuse
+                        ? "Mirror kept cached corners because display geometry was unavailable."
+                        : "Mirror used default rounding because no compatible display geometry was available.")
+                }
+                return
+            }
+            await self?.applyDisplayGeometry(geometry)
+        }
+    }
+
+    private func applyDisplayGeometry(_ geometry: MirrorDisplayGeometry) {
+        guard !Task.isCancelled, !didStop, !isStopping, let model,
+              model.mirrorCornerStyle == .matchDevice else { return }
+        if let geometryPhoneID { model.mirrorGeometryByPhone[geometryPhoneID] = geometry }
+        Logger.local(geometry.outline == nil
+            ? "Mirror matched the Android corner radii."
+            : "Mirror matched the Android display outline.")
+        windowController?.setDisplayGeometry(geometry)
     }
 
     private func attachControl(connection: NWConnection) {
@@ -683,6 +814,10 @@ final class MirrorSession {
         let channel = ScrcpyControlChannel(connection: connection, startConnection: false) { [weak self] text in
             Task { @MainActor in self?.clipboardBridge?.deviceClipboardChanged(text) }
         }
+        attachControl(channel: channel)
+    }
+
+    func attachControl(channel: ScrcpyControlChannel) {
         if streamWidth > 0, streamHeight > 0 {
             channel.updateDeviceSize(width: streamWidth, height: streamHeight)
         }
@@ -716,6 +851,7 @@ final class MirrorSession {
         screenOffTask?.cancel()
         screenOffTask = nil
         screenOffDeadline = nil
+        isIdleTimerWaitingForMirrorUse = false
         guard windowController != nil, !didStop, !isStopping,
               model?.mirrorScreenOffAfterThirtySecondsEnabled == true else { return }
         recordMirrorActivity()
@@ -754,10 +890,17 @@ final class MirrorSession {
         guard deviceLockMonitorTask == nil else { return }
         let serial = serial
         deviceLockMonitorTask = Task { [weak self] in
+            var missingReading = false
             while !Task.isCancelled {
-                let state = await AndroidDeviceLockStateProbe.currentState(serial: serial)
+                guard let commandCount = self?.screenPower.commandCount else { return }
+                let reading = await AndroidDeviceLockStateProbe.currentReading(serial: serial)
                 guard !Task.isCancelled, let self, !self.didStop, !self.isStopping else { return }
-                self.applyDeviceLockState(state)
+                let unavailable = reading.lock == .unknown && reading.isAsleep == nil
+                if missingReading && !unavailable { self.wakeInputMonitor?.connectionRestored() }
+                missingReading = unavailable
+                self.screenPower.observe(isAsleep: reading.isAsleep, asOf: commandCount)
+                self.updateWakeInputMonitor()
+                self.applyDeviceLockState(reading.lock)
                 try? await Task.sleep(nanoseconds: AndroidDeviceLockStateProbe.pollingIntervalNanoseconds)
             }
         }
@@ -772,6 +915,10 @@ final class MirrorSession {
 
     private func recordMirrorActivity(now: Date = Date()) {
         guard model?.mirrorScreenOffAfterThirtySecondsEnabled ?? true else { return }
+        if isIdleTimerWaitingForMirrorUse {
+            scheduleAutomaticScreenOffIfNeeded()
+            return
+        }
         screenOffDeadline = Self.screenOffDeadline(after: now, delay: Self.automaticScreenOffDelay)
     }
 

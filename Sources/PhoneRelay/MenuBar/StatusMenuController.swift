@@ -123,7 +123,7 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
 extension AppModel {
     /// "Connected over Wi-Fi", or what the connection window would say.
     var statusMenuConnectionText: String {
-        guard hasActiveMirrorSession else { return connectionPillState.text }
+        guard hasActiveMirrorSession else { return connectionPillText }
         if isMirroringUnencrypted { return "Connected over Wi-Fi, not encrypted" }
         return Self.isWirelessTransport(
             serial: selectedDevice.adbSerial, network: selectedDevice.network

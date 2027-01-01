@@ -204,9 +204,12 @@ extension AppModel {
                     self.presentLocalNetworkPermissionHint()
                 }
                 self.noteConnectionStall(
-                    savedRouteSawNoRouteToHost ? .localNetworkDenied : .wirelessRouteMissing,
+                    savedRouteSawNoRouteToHost && self.localNetworkAccess == .blocked ? .localNetworkDenied : .wirelessRouteMissing,
                     detail: "No reachable wireless route for \(savedTarget); saved address and mDNS both came up empty."
                 )
+                if savedRouteSawNoRouteToHost {
+                    _ = await self.replaceADBServerStartedElsewhere()
+                }
                 return
             }
             if let refreshedSavedTarget {
@@ -758,7 +761,7 @@ extension AppModel {
             case .actionNeeded: return "Action needed"
             case .connecting: return "Connecting"
             case .reconnecting: return "Reconnecting"
-            case .waitingForPhone: return "Retrying saved Wi-Fi"
+            case .waitingForPhone: return "Waiting for phone"
             case .online: return "Online"
             case .failed: return "Connection failed"
             }
@@ -782,6 +785,18 @@ extension AppModel {
         return .noPhone
     }
 
+    /// A confirmed denial remains actionable during backoff even after the
+    /// transient error message has expired.
+    var shouldOpenLocalNetworkSettings: Bool {
+        guard localNetworkAccess == .blocked, !isUSBConnectionAvailable, !isMirroring,
+              !latestHasUnauthorizedUSBDevice, latestADBStatusText != "adb missing" else { return false }
+        if activeError?.title == Self.localNetworkBlockedErrorTitle { return true }
+        if case .waiting(_, _, .localNetworkDenied) = connectionCoordinator.automaticReconnectState {
+            return !connectionCoordinator.hasManualConnectionWorkInFlight
+        }
+        return false
+    }
+
     /// Live pill state for the connection screen, derived from the same unified
     /// connection signals. `reconnecting` only after a connection has actually
     /// been established once this session (otherwise the first attempt reads
@@ -791,17 +806,18 @@ extension AppModel {
         // watcher has already started reconnecting, communicate the current
         // work instead of a remedy that may no longer be necessary.
         let hasBlockingError = activeError != nil && !isActivelyConnecting
-        if latestADBStatusText != "adb missing",
-           !latestHasUnauthorizedUSBDevice,
-           activeError?.title != Self.localNetworkBlockedErrorTitle,
-           let plateauFailure = automaticReconnectPlateauFailure {
-            // Pairing and a missing listener both require a phone-side action.
-            // Other failures keep retrying the remembered endpoint.
-            switch plateauFailure {
-            case .pairingRequired, .wirelessListenerMissing:
-                return .actionNeeded
-            default:
-                return .waitingForPhone
+        if !isMirroring && !latestHasUnauthorizedUSBDevice && latestADBStatusText != "adb missing" {
+            if connectionCoordinator.adbDaemonRecoveryInFlight { return .reconnecting }
+            if shouldOpenLocalNetworkSettings { return .actionNeeded }
+            if !isPairing, !connectionCoordinator.hasManualConnectionWorkInFlight,
+               case .waiting(_, _, let failure) = connectionCoordinator.automaticReconnectState {
+                switch failure {
+                case .pairingRequired where isAutomaticReconnectAtPlateau,
+                     .wirelessListenerMissing:
+                    return .actionNeeded
+                default:
+                    return .waitingForPhone
+                }
             }
         }
         return Self.resolveConnectionPillState(
@@ -837,8 +853,22 @@ extension AppModel {
     }
 
     var connectionPillText: String {
-        Self.connectionPillText(
-            state: connectionPillState,
+        let state = connectionPillState
+        if state == .actionNeeded && shouldOpenLocalNetworkSettings { return "Allow Local Network" }
+        if state == .reconnecting && connectionCoordinator.adbDaemonRecoveryInFlight {
+            return "Restoring connection…"
+        }
+        if state == .waitingForPhone && isMatchingLiveWirelessConnectionAvailable {
+            return "Phone found. Retrying…"
+        }
+        if state == .actionNeeded, !latestHasUnauthorizedUSBDevice,
+           latestADBStatusText != "adb missing", activeError?.title != Self.localNetworkBlockedErrorTitle,
+           case .waiting(_, _, let failure) = connectionCoordinator.automaticReconnectState {
+            if failure == .wirelessListenerMissing { return "Plug in once" }
+            if failure == .pairingRequired { return "Pair phone again" }
+        }
+        return Self.connectionPillText(
+            state: state,
             activeErrorTitle: activeError?.title,
             hasUnauthorizedUSBDevice: latestHasUnauthorizedUSBDevice,
             adbStatusText: latestADBStatusText
@@ -897,7 +927,7 @@ extension AppModel {
         hasUnauthorizedUSBDevice: Bool,
         authorizedDevices: [AuthorizedADBDevice],
         discoveredPhones: [DiscoveredPhone],
-        localNetworkPermissionGranted: Bool,
+        localNetworkAccess: LocalNetworkAccess,
         adbStatusText: String,
         reconnectAttemptCount: Int,
         activeErrorMessage: String?,
@@ -907,7 +937,7 @@ extension AppModel {
         now: Date = Date()
     ) -> ConnectionHealthSnapshot {
         let hasAuthorizedUSB = authorizedDevices.contains(where: \.isUSB)
-        let hasWirelessDevice = authorizedDevices.contains { !$0.isUSB }
+        let hasWirelessDevice = authorizedDevices.contains { !$0.isUSB && isWirelessADBTarget($0.serial) }
         let hasWiFiReachability = hasWirelessDevice || discoveredPhones.contains { $0.kind.isConnectable }
         let selectedTransport = selectedTransportLabel(serial: selectedSerial, network: selectedNetwork)
 
@@ -923,15 +953,10 @@ extension AppModel {
         let wifiItem = ConnectionHealthSnapshot.Item(
             id: "wifi",
             title: "Wi-Fi reachability",
-            value: hasWiFiReachability ? "Reachable" : "Not reachable",
-            level: hasWiFiReachability ? .ok : .warning
+            value: hasWirelessDevice ? "Reachable" : (hasWiFiReachability ? "Discovered" : "Not reachable"),
+            level: hasWirelessDevice ? .ok : (hasWiFiReachability ? .neutral : .warning)
         )
-        let permissionItem = ConnectionHealthSnapshot.Item(
-            id: "local-network",
-            title: "Local network",
-            value: localNetworkPermissionGranted ? "Allowed" : "Not confirmed",
-            level: localNetworkPermissionGranted ? .ok : .warning
-        )
+        let permissionItem = localNetworkHealthItem(localNetworkAccess)
         let adbItem = ConnectionHealthSnapshot.Item(
             id: "adb",
             title: "adb status",
@@ -981,11 +1006,21 @@ extension AppModel {
                 hasUnauthorizedUSBDevice: hasUnauthorizedUSBDevice,
                 hasAuthorizedUSB: hasAuthorizedUSB,
                 hasWiFiReachability: hasWiFiReachability,
-                localNetworkPermissionGranted: localNetworkPermissionGranted,
+                localNetworkAccess: localNetworkAccess,
                 adbStatusText: adbStatusText,
                 activeErrorMessage: activeErrorMessage
             )
         )
+    }
+
+    nonisolated static func localNetworkHealthItem(_ access: LocalNetworkAccess) -> ConnectionHealthSnapshot.Item {
+        let (value, level): (String, ConnectionHealthSnapshot.Level) = switch access {
+        case .checking: ("Checking", .neutral)
+        case .unavailable: ("Unavailable", .neutral)
+        case .allowed: ("Allowed", .ok)
+        case .blocked: ("Blocked", .issue)
+        }
+        return .init(id: "local-network", title: "Local network", value: value, level: level)
     }
 
     nonisolated static func wifiHandoffHealthItem(
@@ -1029,7 +1064,7 @@ extension AppModel {
         hasUnauthorizedUSBDevice: Bool,
         hasAuthorizedUSB: Bool,
         hasWiFiReachability: Bool,
-        localNetworkPermissionGranted: Bool,
+        localNetworkAccess: LocalNetworkAccess,
         adbStatusText: String,
         activeErrorMessage: String?
     ) -> String {
@@ -1042,7 +1077,7 @@ extension AppModel {
         if hasUnauthorizedUSBDevice {
             return "Unlock the phone and tap Allow on the USB debugging prompt."
         }
-        if !localNetworkPermissionGranted && !hasAuthorizedUSB {
+        if localNetworkAccess == .blocked && !hasAuthorizedUSB {
             return localNetworkRecommendedFix
         }
         if isActivelyConnecting {

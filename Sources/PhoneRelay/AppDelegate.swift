@@ -718,6 +718,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
             model.shutdown()
         }
         closeAllAppWindows()
+        Logger.flush()
     }
 
     private func closeAllAppWindows() {
@@ -1019,7 +1020,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
                 self?.toggleMirroring(nil)
                 return nil
             case ("l", false):
-                self?.togglePhoneScreen(nil)
+                if !event.isARepeat { self?.togglePhoneScreen(nil) }
                 return nil
             case ("+", false), ("=", false):
                 self?.zoomIn(nil)
@@ -1377,6 +1378,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificat
             if menuItem.action == #selector(toggleScreenRecording(_:)) {
                 updateScreenRecordingMenuItem(menuItem)
                 return model.hasActiveMirrorSession || model.isRecording
+            }
+            if menuItem.action == #selector(togglePhoneScreen(_:)) {
+                menuItem.title = model.phoneScreenMenuTitle
             }
             if menuItem.action == #selector(togglePresentationMode(_:)) {
                 menuItem.title = model.presentationModeEnabled
