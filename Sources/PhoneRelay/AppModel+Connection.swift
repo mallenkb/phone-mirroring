@@ -522,8 +522,19 @@ extension AppModel {
             logBlockedRequest()
             return
         }
+        // Without fresh evidence the loop would find every phone parked and
+        // exit at once, then the next poll would start it again. Stay quiet
+        // until a discovery, network, wake or cable event changes something.
+        guard trigger.evidenceKey != nil || !isEveryReconnectCandidateParked else {
+            logBlockedRequest()
+            return
+        }
         connectionCoordinator.lastLoggedReconnectBlock = nil
-        if evidenceRecord != nil {
+        if Self.shouldPreferReconnectRecord(
+            trigger: trigger,
+            matchesDiscovery: evidenceRecord != nil,
+            isParked: isEveryReconnectCandidateParked
+        ) {
             connectionCoordinator.automaticReconnectPreferredRecordID = record.id
         }
 
@@ -543,6 +554,27 @@ extension AppModel {
                 initialTrigger: trigger,
                 taskGeneration: taskGeneration
             )
+        }
+    }
+
+    /// A wake or network change earns a parked phone one dial. Without this the
+    /// new loop would skip it as parked and exit before trying.
+    nonisolated static func shouldPreferReconnectRecord(
+        trigger: ConnectionCoordinator.AutomaticReconnectTrigger,
+        matchesDiscovery: Bool,
+        isParked: Bool
+    ) -> Bool {
+        matchesDiscovery || (isParked && trigger.evidenceKey != nil)
+    }
+
+    /// Every saved phone is known to have its Wi-Fi listener off, and nothing
+    /// new has arrived to suggest otherwise.
+    var isEveryReconnectCandidateParked: Bool {
+        guard !connectionCoordinator.automaticReconnectBypassPending,
+              connectionCoordinator.automaticReconnectPreferredRecordID == nil else { return false }
+        let candidates = automaticWirelessReconnectRecords
+        return !candidates.isEmpty && candidates.allSatisfy {
+            connectionCoordinator.wirelessListenerMissingRecordIDs.contains($0.id)
         }
     }
 
@@ -1710,7 +1742,10 @@ extension AppModel {
             return
         }
 
+        // A parked phone can stay in the mDNS cache. Seeing it again on a poll
+        // is not news; showing "Connecting" for it would also speed up polling.
         if let phone = liveRememberedPhone,
+           !isEveryReconnectCandidateParked,
            !isAutoConnectAddressCoolingDown(phone.address) {
             lastPresenceAutoConnectAttemptAt = Date()
             isAutoConnecting = true

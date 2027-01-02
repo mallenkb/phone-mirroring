@@ -227,17 +227,25 @@ final class MirrorRenderView: NSView {
         didSet { updateVideoLayerFrame() }
     }
 
+    /// Lets the windowed mirror crop the black rows scrcpy's rounding leaves
+    /// in the stream. Fullscreen is black around the picture, so they don't show.
+    var displayGeometry: MirrorDisplayGeometry? {
+        didSet { updateVideoLayerFrame() }
+    }
+
+    /// Where the whole stream lands, bars included. Windowed, the bars fall
+    /// outside the view; touches map through the same rect, so they stay aligned.
     private var renderedVideoRect: CGRect {
-        let frame = Self.videoFrame(for: bounds)
-        return fitsFullscreen ? Self.fittedVideoRect(for: aspect, in: frame) : frame
+        fitsFullscreen
+            ? Self.fittedVideoRect(for: aspect, in: bounds)
+            : Self.videoFrame(for: bounds, stream: aspect, letterbox: displayGeometry?.letterbox(in: aspect) ?? .zero)
     }
 
     func updateVideoLayerFrame() {
-        let frame = Self.videoFrame(for: bounds)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         sampleBufferDisplayLayer.videoGravity = fitsFullscreen ? .resizeAspect : .resize
-        sampleBufferDisplayLayer.frame = frame
+        sampleBufferDisplayLayer.frame = fitsFullscreen ? bounds : renderedVideoRect
         touchOverlayLayer.frame = bounds
         CATransaction.commit()
     }
@@ -458,8 +466,19 @@ final class MirrorRenderView: NSView {
         return CGRect(origin: origin, size: fittedSize)
     }
 
-    static func videoFrame(for bounds: CGRect) -> CGRect {
-        bounds
+    static func videoFrame(
+        for bounds: CGRect, stream: CGSize = .zero, letterbox: CGSize = .zero
+    ) -> CGRect {
+        // Half a pixel more keeps black from blending into the edge when scaled.
+        func overscan(_ bar: CGFloat, _ length: CGFloat, _ visible: CGFloat) -> CGFloat {
+            guard bar > 0 else { return 0 }
+            let crop = bar + 0.5
+            return length > crop * 2 ? visible * crop / (length - crop * 2) : 0
+        }
+        return bounds.insetBy(
+            dx: -overscan(letterbox.width, stream.width, bounds.width),
+            dy: -overscan(letterbox.height, stream.height, bounds.height)
+        )
     }
 }
 

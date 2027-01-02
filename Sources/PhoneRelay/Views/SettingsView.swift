@@ -393,6 +393,15 @@ struct SettingsView: View {
 
                 rowDivider
 
+                toggleRow(
+                    icon: "photo",
+                    isOn: $model.screenshotPreviewEnabled,
+                    title: "Show floating screenshot preview",
+                    subtitle: "Open, drag or delete a screenshot from the preview. Turn this off for a brief confirmation in the mirror."
+                )
+
+                rowDivider
+
                 captureFolderRow(
                     title: "Screen recordings",
                     path: model.recordingFolderPath,

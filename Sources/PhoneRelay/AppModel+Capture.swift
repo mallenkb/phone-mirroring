@@ -139,6 +139,7 @@ extension AppModel {
     // MARK: - Capture cues
 
     enum CaptureCueKind: Equatable {
+        case screenshot(wasCopied: Bool)
         case recordingStarted
         case recordingSaving
         case recordingStopped
@@ -150,6 +151,7 @@ extension AppModel {
 
         var title: String {
             switch kind {
+            case .screenshot(let wasCopied): return wasCopied ? "Screenshot copied" : "Screenshot saved"
             case .recordingStarted: return "Recording started"
             case .recordingSaving: return "Saving recording..."
             case .recordingStopped: return "Recording saved"
@@ -158,6 +160,7 @@ extension AppModel {
 
         var symbolName: String {
             switch kind {
+            case .screenshot: return "camera.fill"
             case .recordingStarted: return "record.circle.fill"
             case .recordingSaving: return "arrow.triangle.2.circlepath"
             case .recordingStopped: return "checkmark.circle.fill"
@@ -173,7 +176,7 @@ extension AppModel {
         captureCue = CaptureCue(kind: kind)
         switch kind {
         case .recordingStarted: playCaptureSound(.recordingStarted)
-        case .recordingSaving: break
+        case .screenshot, .recordingSaving: break
         case .recordingStopped: playCaptureSound(.recordingStopped)
         }
     }
@@ -238,8 +241,7 @@ extension AppModel {
     func takeScreenshot() {
         let serial = selectedDevice.adbSerial
         let outputDirectory = screenshotOutputDirectory()
-        // Only the shutter plays now. The preview says what happened once the
-        // capture has really been saved and copied.
+        // Play the shutter immediately, then confirm the actual result after saving.
         playCaptureSound(.shutter)
         Task {
             let result = await Task.detached { () -> Result<URL, MediaCaptureService.ScreenshotError> in
@@ -257,7 +259,7 @@ extension AppModel {
                 Logger.log("Saved screenshot: \(url.path)")
                 self.lastCaptureURL = url
                 let wasCopied = self.copyScreenshotToClipboard(at: url)
-                self.showScreenshotPreview(url, wasCopied: wasCopied)
+                self.presentScreenshotFeedback(for: url, wasCopied: wasCopied)
             case .failure(.adbMissing):
                 self.reportError("Screenshot failed", "adb wasn’t found. Install Android platform-tools and try again.")
             case .failure(.emptyOutput):
@@ -300,10 +302,15 @@ extension AppModel {
         return true
     }
 
-    private func showScreenshotPreview(_ url: URL, wasCopied: Bool) {
+    func presentScreenshotFeedback(for url: URL, wasCopied: Bool) {
+        let kind = CaptureCueKind.screenshot(wasCopied: wasCopied)
+        guard screenshotPreviewEnabled else {
+            presentCaptureCue(kind)
+            return
+        }
         ScreenshotPreviewController.shared.show(
             url: url,
-            title: wasCopied ? "Screenshot copied" : "Screenshot saved",
+            title: CaptureCue(kind: kind).title,
             beside: mirrorSession?.window,
             onDelete: { [weak self] in self?.deleteCapture(url) }
         )

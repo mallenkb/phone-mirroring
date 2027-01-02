@@ -108,6 +108,19 @@ struct MirrorDisplayGeometry: Sendable {
         return shortSideError <= 8
     }
 
+    /// Black pixels at each end of the stream. scrcpy rounds the encoder size
+    /// down, then Android centres the whole display inside it, so one axis is
+    /// left slightly short. Rounded up because a partly covered row is dark too.
+    func letterbox(in stream: CGSize) -> CGSize {
+        guard matches(stream: stream) else { return .zero }
+        let scale = min(stream.width / size.width, stream.height / size.height)
+        func bar(_ length: CGFloat, _ content: CGFloat) -> CGFloat {
+            let spare = (length - content * scale) / 2
+            return spare > 0.01 ? spare.rounded(.up) : 0
+        }
+        return CGSize(width: bar(stream.width, size.width), height: bar(stream.height, size.height))
+    }
+
     func canReuse(for stream: CGSize) -> Bool {
         outline == nil && radii == .uniform(radii.topLeft) && matches(stream: stream)
     }

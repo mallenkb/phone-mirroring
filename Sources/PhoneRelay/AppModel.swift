@@ -176,6 +176,7 @@ final class AppModel: ObservableObject {
     nonisolated static let legacyWirelessCompatibilityDefaultsKey = "Connection.allowLegacyADBWireless"
     nonisolated static let screenshotFolderPathDefaultsKey = "Capture.screenshotFolderPath"
     nonisolated static let screenshotFolderBookmarkDefaultsKey = "Capture.screenshotFolderBookmark"
+    nonisolated static let screenshotPreviewEnabledDefaultsKey = "Capture.screenshotPreviewEnabled"
     nonisolated static let recordingFolderPathDefaultsKey = "Capture.recordingFolderPath"
     nonisolated static let recordingFolderBookmarkDefaultsKey = "Capture.recordingFolderBookmark"
     nonisolated static let recordingMaxMinutesDefaultsKey = "Capture.recordingMaxMinutes"
@@ -490,6 +491,14 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.string(forKey: AppModel.screenshotFolderPathDefaultsKey)
     @Published var recordingFolderPath: String? =
         UserDefaults.standard.string(forKey: AppModel.recordingFolderPathDefaultsKey)
+    @Published var screenshotPreviewEnabled =
+        UserDefaults.standard.bool(forKey: AppModel.screenshotPreviewEnabledDefaultsKey) {
+        didSet {
+            guard oldValue != screenshotPreviewEnabled else { return }
+            UserDefaults.standard.set(screenshotPreviewEnabled, forKey: Self.screenshotPreviewEnabledDefaultsKey)
+            if !screenshotPreviewEnabled { ScreenshotPreviewController.shared.dismiss() }
+        }
+    }
 
     // MARK: - Mirroring quality (applied to the next mirror session)
 

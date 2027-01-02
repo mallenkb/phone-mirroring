@@ -189,6 +189,58 @@ final class ScrcpyVideoStreamTests: XCTestCase {
         XCTAssertEqual(packets.last?.pts, 7)
     }
 
+    /// A long mirror must not keep the video it has already shown.
+    func testVideoBufferReleasesPacketsItHasParsed() throws {
+        let stream = ScrcpyVideoStream(port: 0, expectsAudio: false)
+        var packets = 0
+        stream.onPacket = { _ in packets += 1 }
+        var header = Data()
+        header.append(Self.deviceNameField("Long"))
+        header.append(contentsOf: [0x68, 0x32, 0x36, 0x34])
+        header.append(Self.sessionPacket(width: 100, height: 200))
+        stream.ingestVideoBytesForTesting(header)
+        let packet = Self.mediaPacket(ptsFlags: 7, payload: Data(repeating: 7, count: 32_000))
+        try assertMemoryStaysFlat(feeding: packet, times: 8_000) { stream.ingestVideoBytesForTesting($0) }
+        XCTAssertEqual(packets, 8_000)
+    }
+
+    func testAudioBufferReleasesPacketsItHasParsed() throws {
+        let stream = ScrcpyVideoStream(port: 0, expectsAudio: true)
+        defer { stream.stop() }
+        var packets = 0
+        stream.onAudioPacket = { _ in packets += 1 }
+        stream.ingestAudioBytesForTesting(Data([0x6F, 0x70, 0x75, 0x73])) // "opus"
+        let packet = Self.mediaPacket(ptsFlags: 7, payload: Data(repeating: 7, count: 32_000))
+        try assertMemoryStaysFlat(feeding: packet, times: 8_000) { stream.ingestAudioBytesForTesting($0) }
+        XCTAssertEqual(packets, 8_000)
+    }
+
+    /// Feeds about 256 MB in chunks that end mid-packet, as a socket does.
+    private func assertMemoryStaysFlat(
+        feeding packet: Data, times: Int, _ ingest: (Data) -> Void
+    ) throws {
+        let split = packet.count - 900
+        let head = packet.subdata(in: 0..<split)
+        let joined = packet.subdata(in: split..<packet.count) + head
+        let before = try XCTUnwrap(Self.memoryFootprint())
+        ingest(head)
+        for _ in 1..<times { autoreleasepool { ingest(joined) } }
+        ingest(packet.subdata(in: split..<packet.count))
+        let after = try XCTUnwrap(Self.memoryFootprint())
+        XCTAssertLessThan(after - before, 64 * 1_048_576)
+    }
+
+    private static func memoryFootprint() -> Int? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? Int(info.phys_footprint) : nil
+    }
+
     func testStoppingDuringVideoPacketCallbackDoesNotTrapParserCleanup() {
         let stream = ScrcpyVideoStream(port: 0, expectsAudio: false)
         var packetCount = 0

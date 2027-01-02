@@ -764,12 +764,13 @@ final class MirrorSession {
     }
 
     /// Run after the first picture and on Android stream changes, never on a
-    /// Mac window resize. A newer stream or a change to Classic cancels delivery.
+    /// Mac window resize. A newer stream cancels delivery.
     func refreshDisplayGeometry() {
         geometryTask?.cancel()
         geometryTask = nil
         guard !didStop, !isStopping, let windowController, let model else { return }
-        guard model.mirrorCornerStyle == .matchDevice, let serial, !serial.isEmpty else {
+        // Classic corners ignore the shape, but the crop still needs the size.
+        guard let serial, !serial.isEmpty else {
             windowController.setDisplayGeometry(nil)
             return
         }
@@ -797,8 +798,7 @@ final class MirrorSession {
     }
 
     private func applyDisplayGeometry(_ geometry: MirrorDisplayGeometry) {
-        guard !Task.isCancelled, !didStop, !isStopping, let model,
-              model.mirrorCornerStyle == .matchDevice else { return }
+        guard !Task.isCancelled, !didStop, !isStopping, let model else { return }
         if let geometryPhoneID { model.mirrorGeometryByPhone[geometryPhoneID] = geometry }
         Logger.local(geometry.outline == nil
             ? "Mirror matched the Android corner radii."

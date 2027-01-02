@@ -753,6 +753,7 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
 
     func setDisplayGeometry(_ geometry: MirrorDisplayGeometry?) {
         displayGeometry = geometry
+        renderView.displayGeometry = geometry
         applyScaledRenderInsets()
         window?.invalidateShadow()
     }

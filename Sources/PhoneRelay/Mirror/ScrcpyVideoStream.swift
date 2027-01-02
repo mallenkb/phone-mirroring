@@ -338,6 +338,7 @@ final class ScrcpyVideoStream {
     private func feedVideo(_ chunk: Data) {
         videoBuffer.append(chunk)
         parseAvailableVideo()
+        videoBuffer.releaseConsumedPrefix()
     }
 
     /// Test seam: drives the video parser directly with a chunk of wire bytes so
@@ -424,6 +425,11 @@ final class ScrcpyVideoStream {
         guard !audioDisabled else { return }
         audioBuffer.append(chunk)
         parseAvailableAudio()
+        audioBuffer.releaseConsumedPrefix()
+    }
+
+    func ingestAudioBytesForTesting(_ chunk: Data) {
+        feedAudio(chunk)
     }
 
     private func parseAvailableAudio() {
@@ -530,5 +536,15 @@ final class ScrcpyVideoStream {
         audioConnection?.cancel()
         controlConnection?.cancel()
         listener?.cancel()
+    }
+}
+
+extension Data {
+    /// `Data.removeFirst` only moves the start index: the removed bytes stay
+    /// allocated, and later appends extend that same storage. A receive buffer
+    /// must copy its small remainder out, or it keeps the whole session's video.
+    mutating func releaseConsumedPrefix() {
+        guard startIndex > 0 else { return }
+        self = Data(self)
     }
 }

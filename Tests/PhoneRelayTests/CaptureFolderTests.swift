@@ -12,6 +12,7 @@ final class CaptureFolderTests: XCTestCase {
     private static let captureDefaultsKeys = [
         AppModel.screenshotFolderPathDefaultsKey,
         AppModel.screenshotFolderBookmarkDefaultsKey,
+        AppModel.screenshotPreviewEnabledDefaultsKey,
         AppModel.recordingFolderPathDefaultsKey,
         AppModel.recordingFolderBookmarkDefaultsKey,
         AppModel.recordingMaxMinutesDefaultsKey,
@@ -149,11 +150,42 @@ final class CaptureFolderTests: XCTestCase {
         XCTAssertEqual(pasteboard.string(forType: .string), "keep me")
     }
 
+    func testScreenshotsDefaultToAToastWithTheClipboardResult() {
+        let model = AppModel(startBackgroundServices: false, pairedPhones: [])
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).png")
+
+        XCTAssertFalse(model.screenshotPreviewEnabled)
+        model.presentScreenshotFeedback(for: url, wasCopied: true)
+        XCTAssertEqual(model.captureCue?.title, "Screenshot copied")
+        XCTAssertEqual(model.captureCue?.symbolName, "camera.fill")
+        XCTAssertEqual(model.captureCue?.isPersistent, false)
+
+        model.presentScreenshotFeedback(for: url, wasCopied: false)
+        XCTAssertEqual(model.captureCue?.title, "Screenshot saved")
+    }
+
+    func testScreenshotPreviewOptInPersistsAndSkipsTheToast() {
+        let model = AppModel(startBackgroundServices: false, pairedPhones: [])
+        model.screenshotPreviewEnabled = true
+
+        let reopened = AppModel(startBackgroundServices: false, pairedPhones: [])
+        XCTAssertTrue(reopened.screenshotPreviewEnabled)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).png")
+        reopened.presentScreenshotFeedback(for: url, wasCopied: true)
+        XCTAssertNil(reopened.captureCue)
+
+        reopened.screenshotPreviewEnabled = false
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: AppModel.screenshotPreviewEnabledDefaultsKey))
+        reopened.presentScreenshotFeedback(for: url, wasCopied: true)
+        XCTAssertEqual(reopened.captureCue?.title, "Screenshot copied")
+    }
+
     func testSettingsViewExposesSeparateCaptureFolderControls() throws {
         let source = try String(contentsOfFile: "Sources/PhoneRelay/Views/SettingsView.swift", encoding: .utf8)
 
         XCTAssertTrue(source.contains("Saved files"))
         XCTAssertTrue(source.contains("model.screenshotFolderPath"))
+        XCTAssertTrue(source.contains("$model.screenshotPreviewEnabled"))
         XCTAssertTrue(source.contains("model.recordingFolderPath"))
         XCTAssertTrue(source.contains("model.chooseScreenshotFolder"))
         XCTAssertTrue(source.contains("model.chooseRecordingFolder"))

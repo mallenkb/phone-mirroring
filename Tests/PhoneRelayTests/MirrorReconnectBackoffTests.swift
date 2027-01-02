@@ -297,6 +297,56 @@ final class MirrorReconnectBackoffTests: XCTestCase {
         }
     }
 
+    func testOnlyFreshEvidenceRetriesAParkedPhone() {
+        func prefers(_ trigger: ConnectionCoordinator.AutomaticReconnectTrigger, parked: Bool) -> Bool {
+            AppModel.shouldPreferReconnectRecord(trigger: trigger, matchesDiscovery: false, isParked: parked)
+        }
+        XCTAssertTrue(prefers(.systemWake(eventID: 1), parked: true))
+        XCTAssertTrue(prefers(.networkRestored(eventID: 1), parked: true))
+        XCTAssertFalse(prefers(.watcher, parked: true))
+        XCTAssertFalse(prefers(.systemWake(eventID: 1), parked: false), "normal selection picks the phone")
+        XCTAssertTrue(AppModel.shouldPreferReconnectRecord(
+            trigger: .discovery(address: "a", eventID: 1), matchesDiscovery: true, isParked: false
+        ))
+    }
+
+    /// 2027-01-01: a parked phone still in the mDNS cache restarted the loop
+    /// about 100 times a minute, flipping "Connecting" each time.
+    @MainActor
+    func testWatcherPollsLeaveAParkedPhoneAloneUntilSomethingChanges() {
+        withoutExplicitDeviceSetupRequired {
+            let record = PairedPhoneRecord(
+                id: "adb-RFCT10ZLTAJ",
+                displayName: "SM S906B",
+                lastAddress: "192.168.68.57:5555",
+                firstPaired: Date(timeIntervalSince1970: 100),
+                lastConnected: Date(timeIntervalSince1970: 300)
+            )
+            let model = AppModel(startBackgroundServices: false, pairedPhones: [record])
+            let coordinator = model.connectionCoordinator
+            let phone = DiscoveredPhone(
+                id: record.id, address: "192.168.68.57:40001", kind: .wirelessDebugging, lastSeen: Date()
+            )
+            model.discoveredPhones = [phone]
+            XCTAssertFalse(model.isEveryReconnectCandidateParked)
+
+            coordinator.wirelessListenerMissingRecordIDs.insert(record.id)
+            XCTAssertTrue(model.isEveryReconnectCandidateParked)
+            for _ in 0..<3 {
+                model.autoConnectToAvailableRememberedDevice(livePhones: [phone])
+                XCTAssertFalse(model.isAutoConnecting)
+                XCTAssertNil(coordinator.automaticReconnectTask)
+            }
+
+            coordinator.automaticReconnectBypassPending = true
+            XCTAssertFalse(model.isEveryReconnectCandidateParked, "a wake, network or discovery event")
+            coordinator.automaticReconnectBypassPending = false
+            coordinator.wirelessListenerMissingRecordIDs.removeAll()
+            model.autoConnectToAvailableRememberedDevice(livePhones: [phone])
+            XCTAssertTrue(model.isAutoConnecting, "an ordinary saved phone still connects")
+        }
+    }
+
     @MainActor
     func testReconnectLoopPrefersHealthyRecordOverParkedOne() {
         withoutExplicitDeviceSetupRequired {

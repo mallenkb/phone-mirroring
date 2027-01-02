@@ -231,6 +231,7 @@ final class ScrcpyControlChannel {
                 return
             case let .message(message, consumed):
                 rxBuffer.removeFirst(consumed)
+                rxBuffer.releaseConsumedPrefix()
                 if case let .clipboard(text) = message {
                     onDeviceClipboard?(text)
                 }

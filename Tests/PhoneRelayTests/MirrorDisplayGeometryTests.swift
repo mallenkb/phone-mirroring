@@ -29,6 +29,60 @@ final class MirrorDisplayGeometryTests: XCTestCase {
         XCTAssertTrue(path.contains(CGPoint(x: 180, y: 390)))
     }
 
+    func testLetterboxMatchesTheRowsLeftByEncoderRounding() throws {
+        let portrait = try XCTUnwrap(MirrorDisplayGeometry.parse(
+            #"PR_DISPLAY {"size":[1080,2340],"radii":[90,90,90,90]}"#
+        ))
+        XCTAssertEqual(portrait.letterbox(in: CGSize(width: 590, height: 1280)), CGSize(width: 0, height: 1))
+        XCTAssertEqual(portrait.letterbox(in: CGSize(width: 584, height: 1280)), CGSize(width: 0, height: 8))
+        XCTAssertEqual(portrait.letterbox(in: CGSize(width: 720, height: 1560)), .zero)
+        XCTAssertEqual(portrait.letterbox(in: CGSize(width: 1280, height: 590)), .zero, "stale orientation")
+        let landscape = try XCTUnwrap(MirrorDisplayGeometry.parse(
+            #"PR_DISPLAY {"size":[2340,1080],"radii":[90,90,90,90]}"#
+        ))
+        XCTAssertEqual(landscape.letterbox(in: CGSize(width: 1280, height: 590)), CGSize(width: 1, height: 0))
+    }
+
+    @MainActor
+    func testWindowCropsTheBarsAndTouchesFollowThePicture() throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 368, height: 798),
+            styleMask: .borderless, backing: .buffered, defer: true
+        )
+        window.isReleasedWhenClosed = false
+        let view = MirrorRenderView(frame: NSRect(x: 0, y: 0, width: 368, height: 798))
+        window.contentView = view
+        view.setStreamSize(width: 590, height: 1280)
+        view.displayGeometry = try XCTUnwrap(MirrorDisplayGeometry.parse(
+            #"PR_DISPLAY {"size":[1080,2340],"radii":[90,90,90,90]}"#
+        ))
+        let frame = view.sampleBufferDisplayLayer.frame
+        let row = frame.height / 1280
+        XCTAssertEqual(frame.minX, 0)
+        XCTAssertEqual(frame.width, 368)
+        XCTAssertEqual(frame.maxY - 798, row * 1.5, accuracy: 0.001)
+        XCTAssertEqual(-frame.minY, row * 1.5, accuracy: 0.001)
+
+        var points: [CGPoint] = []
+        view.onPointerEvent = { points.append($0.normalized) }
+        for y in [CGFloat(0), 399, 798] {
+            view.mouseMoved(with: try XCTUnwrap(NSEvent.mouseEvent(
+                with: .mouseMoved, location: NSPoint(x: 184, y: y), modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0
+            )))
+        }
+        XCTAssertEqual(points.count, 3)
+        XCTAssertEqual(points[0].y, 1 - 1.5 / 1280, accuracy: 0.00001)
+        XCTAssertEqual(points[1].y, 0.5, accuracy: 0.00001)
+        XCTAssertEqual(points[2].y, 1.5 / 1280, accuracy: 0.00001)
+
+        view.fitsFullscreen = true
+        XCTAssertEqual(view.sampleBufferDisplayLayer.frame, view.bounds)
+        view.fitsFullscreen = false
+        view.setStreamSize(width: 1280, height: 590)
+        XCTAssertEqual(view.sampleBufferDisplayLayer.frame, view.bounds, "old geometry must not crop a new stream")
+    }
+
     func testOnlyUniformCornersCanBeReusedWithACompatibleStream() throws {
         let geometry = try XCTUnwrap(MirrorDisplayGeometry.parse(
             #"PR_DISPLAY {"size":[2400,1080],"radii":[105,105,105,105]}"#
