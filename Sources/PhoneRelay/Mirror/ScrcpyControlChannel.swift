@@ -17,6 +17,7 @@ final class ScrcpyControlChannel {
         case getClipboard = 8
         case setClipboard = 9
         case setDisplayPower = 10
+        case resetVideo = 17
     }
 
     /// Messages the device pushes back over the control socket.
@@ -110,6 +111,10 @@ final class ScrcpyControlChannel {
     }
 
     // MARK: - High level
+
+    func resetVideo() {
+        write(Data([MessageType.resetVideo.rawValue]))
+    }
 
     func sendTouch(action: TouchAction, normalized: CGPoint, button: UInt32 = 0) {
         guard deviceWidth > 0, deviceHeight > 0 else { return }

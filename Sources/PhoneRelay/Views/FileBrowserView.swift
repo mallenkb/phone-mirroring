@@ -53,6 +53,7 @@ final class FileBrowserModel: ObservableObject {
     @Published private(set) var entries: [PhoneFileEntry] = [] {
         didSet {
             entryIDs = Set(entries.map(\.id))
+            sortedEntries = nil
             entriesRevision += 1
             rebuildVisibleEntries()
         }
@@ -174,13 +175,15 @@ final class FileBrowserModel: ObservableObject {
     var canGoForward: Bool { !forwardStack.isEmpty }
     var canGoUp: Bool { PhoneFileBrowserService.parent(of: path) != nil }
 
+    private var sortedEntries: [PhoneFileEntry]?
     private func rebuildVisibleEntries() {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        visibleEntries = FileBrowserPresentation.sorted(entries, by: sortField, ascending: sortAscending)
-            .filter { entry in
-                (showHiddenFiles || !FileBrowserPresentation.isHidden(entry))
-                    && (query.isEmpty || entry.name.localizedCaseInsensitiveContains(query))
-            }
+        let ordered = sortedEntries ?? FileBrowserPresentation.sorted(entries, by: sortField, ascending: sortAscending)
+        sortedEntries = ordered
+        visibleEntries = ordered.filter { entry in
+            (showHiddenFiles || !FileBrowserPresentation.isHidden(entry))
+                && (query.isEmpty || entry.name.localizedCaseInsensitiveContains(query))
+        }
     }
 
     var hiddenEntryCount: Int {
@@ -278,10 +281,10 @@ final class FileBrowserModel: ObservableObject {
     }
 
     @Published private(set) var sortField: SortField = .name {
-        didSet { rebuildVisibleEntries() }
+        didSet { sortedEntries = nil; rebuildVisibleEntries() }
     }
     @Published private(set) var sortAscending = true {
-        didSet { rebuildVisibleEntries() }
+        didSet { sortedEntries = nil; rebuildVisibleEntries() }
     }
 
     func toggleSort(_ field: SortField) {
@@ -1950,11 +1953,16 @@ private struct FileBrowserGalleryCell: View {
                   PhoneThumbnailStore.isThumbnailable(entry),
                   let context = model.thumbnailContext
             else { return }
-            let loadedData = await Task.detached(priority: .utility) {
+            let load = Task.detached(priority: .utility) {
                 model.loadThumbnailData(
                     directory: context.directory, entry: entry, serial: context.serial
                 )
-            }.value
+            }
+            let loadedData = await withTaskCancellationHandler {
+                await load.value
+            } onCancel: {
+                load.cancel()
+            }
             if !Task.isCancelled, let loadedData {
                 thumbnail = NSImage(data: loadedData)
             }

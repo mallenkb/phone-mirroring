@@ -4,6 +4,8 @@ import AppKit
 struct SettingsView: View {
     @ObservedObject var model: AppModel
     @State private var selectedTab: SettingsTab = .devices
+    @AppStorage(MirrorTuning.showStatsKey) private var showDeliveryStats = false
+    @AppStorage(MirrorTuning.key) private var adaptWireless = false
     @State private var isCustomQualityEditing = false
     @AppStorage("SUEnableAutomaticChecks") private var checksForUpdates = true
     @AppStorage("SUAutomaticallyUpdate") private var downloadsUpdates = true
@@ -258,6 +260,25 @@ struct SettingsView: View {
             }
             .padding(14)
 
+            rowDivider
+
+            toggleRow(
+                icon: "wifi",
+                isOn: $adaptWireless,
+                title: "Adapt Wi-Fi quality",
+                subtitle: "Adjust bitrate and resolution at the next connection based on delays in recent sessions. Your settings remain the upper limits."
+            )
+            rowDivider
+
+            toggleRow(
+                icon: "speedometer",
+                isOn: $showDeliveryStats,
+                title: "Show mirror performance",
+                subtitle: "Show incoming frames per second, Mac queue delay and skipped frames in the mirror."
+            )
+            .onChange(of: showDeliveryStats) { enabled in
+                model.mirrorSession?.showPerformance(enabled)
+            }
             rowDivider
 
             scrollingPickerRow(

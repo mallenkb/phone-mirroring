@@ -53,8 +53,10 @@ struct FolderListingCache {
         listings[path] = entries
         order.removeAll { $0 == path }
         order.append(path)
-        while order.count > limit {
-            listings[order.removeFirst()] = nil
+        // A folder count alone cannot bound a cache of camera rolls.
+        var count = listings.values.reduce(0) { $0 + $1.count }
+        while !order.isEmpty && (order.count > limit || count > 20_000) {
+            count -= listings.removeValue(forKey: order.removeFirst())?.count ?? 0
         }
     }
 }

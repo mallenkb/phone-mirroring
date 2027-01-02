@@ -5,9 +5,8 @@ import ObjCSupport
 /// Plays the phone's audio on the Mac. scrcpy streams Opus at 16 kbps and the
 /// player decodes each packet to PCM before scheduling it on the audio engine.
 ///
-/// This is a best-effort, opt-in feature: real-time clock drift isn't corrected,
-/// so very long sessions may accumulate a little latency. It never touches the
-/// video path.
+/// Bound both work waiting for conversion and samples waiting for playback.
+/// The stream queue never waits for the audio engine.
 final class MirrorAudioPlayer: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
@@ -16,6 +15,10 @@ final class MirrorAudioPlayer: @unchecked Sendable {
     private let converter: AVAudioConverter
     private let queue = DispatchQueue(label: "mirror.audio.player", qos: .userInitiated)
     private var running = false
+    private var scratch: AVAudioCompressedBuffer?
+    private var freePCM: [AVAudioPCMBuffer] = []
+    private var scheduledFrames = 0
+    private let slots = DispatchSemaphore(value: 8)
 
     init?() {
         guard
@@ -65,15 +68,20 @@ final class MirrorAudioPlayer: @unchecked Sendable {
             player.stop()
             engine.stop()
             running = false
+            freePCM.removeAll()
+            scratch = nil
         }
     }
 
     /// Feed one Opus packet from the stream.
     func enqueue(_ packet: Data) {
+        guard !packet.isEmpty, slots.wait(timeout: .now()) == .success else { return }
+        let arrival = DispatchTime.now().uptimeNanoseconds
         queue.async { [self] in
-            guard running, !packet.isEmpty else { return }
+            defer { slots.signal() }
+            guard running, DispatchTime.now().uptimeNanoseconds - arrival < 100_000_000 else { return }
             guard let inBuffer = makeInputBuffer(from: packet),
-                  let outBuffer = AVAudioPCMBuffer(pcmFormat: renderFormat, frameCapacity: 4096)
+                  let outBuffer = freePCM.popLast() ?? AVAudioPCMBuffer(pcmFormat: renderFormat, frameCapacity: 4096)
             else {
                 return
             }
@@ -92,16 +100,30 @@ final class MirrorAudioPlayer: @unchecked Sendable {
                 Logger.log("MirrorAudioPlayer: convert failed: \(error?.localizedDescription ?? "unknown")")
                 return
             }
-            player.scheduleBuffer(outBuffer, completionHandler: nil)
+            // At 48 kHz, 5,760 frames cover 120 ms. Skip excess audio after
+            // bursts or clock drift instead of scheduling increasingly late audio.
+            let frames = Int(outBuffer.frameLength)
+            guard frames > 0, scheduledFrames + frames <= 5_760 else {
+                freePCM.append(outBuffer)
+                return
+            }
+            scheduledFrames += frames
+            player.scheduleBuffer(outBuffer, completionCallbackType: .dataRendered) { [weak self] _ in
+                self?.queue.async { [weak self] in
+                    guard let self else { return }
+                    self.scheduledFrames -= frames
+                    if self.running && self.freePCM.count < 8 { self.freePCM.append(outBuffer) }
+                }
+            }
         }
     }
 
     private func makeInputBuffer(from packet: Data) -> AVAudioBuffer? {
-        let buffer = AVAudioCompressedBuffer(
-            format: sourceFormat,
-            packetCapacity: 1,
-            maximumPacketSize: packet.count
-        )
+        if Int(scratch?.byteCapacity ?? 0) < packet.count {
+            scratch = AVAudioCompressedBuffer(format: sourceFormat, packetCapacity: 1,
+                                              maximumPacketSize: max(1_500, packet.count))
+        }
+        guard let buffer = scratch else { return nil }
         packet.withUnsafeBytes { raw in
             guard let src = raw.baseAddress else { return }
             memcpy(buffer.data, src, packet.count)

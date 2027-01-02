@@ -14,6 +14,9 @@ final class PhoneThumbnailStore: @unchecked Sendable {
     private let memoryCache = NSCache<NSString, NSData>()
     private let concurrencyGate = DispatchSemaphore(value: 3)
     private let diskDirectory: URL
+    private let cleanup = DispatchQueue(label: "thumbnail.cleanup", qos: .utility)
+    private var writes = 0
+    private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
 
     nonisolated static let thumbnailableExtensions: Set<String> = [
         "jpg", "jpeg", "png", "gif", "heic", "heif", "webp", "bmp", "tiff"
@@ -24,10 +27,34 @@ final class PhoneThumbnailStore: @unchecked Sendable {
 
     private init() {
         memoryCache.countLimit = 512
+        memoryCache.totalCostLimit = 16 * 1024 * 1024
         diskDirectory = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent("PhoneRelay Thumbnails", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
+        pressure.setEventHandler { [weak self] in self?.memoryCache.removeAllObjects() }
+        pressure.resume()
+        cleanup.async { [weak self] in self?.pruneDiskCache() }
+    }
+
+    // Run off the hot path, only in this store's own cache directory.
+    private func pruneDiskCache() {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: diskDirectory,
+                includingPropertiesForKeys: Array(keys)) else { return }
+        var entries: [(URL, Date, Int)] = []
+        var bytes = 0
+        for url in urls where url.pathExtension == "png" && url.lastPathComponent.count == 68 {
+            guard let info = try? url.resourceValues(forKeys: keys), info.isRegularFile == true,
+                  let size = info.fileSize else { continue }
+            bytes += size
+            entries.append((url, info.contentModificationDate ?? .distantPast, size))
+        }
+        guard bytes > 64 * 1024 * 1024 else { return }
+        for (url, _, size) in entries.sorted(by: { $0.1 < $1.1 }) {
+            if bytes <= 48 * 1024 * 1024 { break }
+            if (try? FileManager.default.removeItem(at: url)) != nil { bytes -= size }
+        }
     }
 
     nonisolated static func isThumbnailable(_ entry: PhoneFileEntry) -> Bool {
@@ -58,17 +85,36 @@ final class PhoneThumbnailStore: @unchecked Sendable {
         }
         let diskURL = diskDirectory.appendingPathComponent(key + ".png")
         if let data = try? Data(contentsOf: diskURL), Self.isDecodableImageData(data) {
-            memoryCache.setObject(data as NSData, forKey: key as NSString)
+            memoryCache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
             return data
         }
 
+        guard !Task.isCancelled else { return nil }
         concurrencyGate.wait()
         defer { concurrencyGate.signal() }
+        guard !Task.isCancelled else { return nil }
         // Another waiter may have produced it while this one was queued.
         if let cached = memoryCache.object(forKey: key as NSString) {
             return cached as Data
         }
 
+        // For small files, a single pull costs less than launching a remote decoder.
+        let preview = (entry.sizeBytes ?? 0) > 512 * 1024
+            ? AndroidDisplayGeometry.preview(.image, value: remotePath, serial: serial) : nil
+        guard !Task.isCancelled,
+              let thumbnailData = preview ?? pullThumbnail(serial: serial, remotePath: remotePath),
+              Self.isDecodableImageData(thumbnailData) else { return nil }
+        try? thumbnailData.write(to: diskURL, options: .atomic)
+        cleanup.async { [weak self] in
+            guard let self else { return }
+            self.writes += 1
+            if self.writes.isMultiple(of: 64) { self.pruneDiskCache() }
+        }
+        memoryCache.setObject(thumbnailData as NSData, forKey: key as NSString, cost: thumbnailData.count)
+        return thumbnailData
+    }
+
+    private func pullThumbnail(serial: String, remotePath: String) -> Data? {
         let scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("PhoneRelay Thumbnails", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -82,8 +128,6 @@ final class PhoneThumbnailStore: @unchecked Sendable {
             let thumbnailData = Self.downscaledPNGData(pulled)
         else { return nil }
 
-        try? thumbnailData.write(to: diskURL, options: .atomic)
-        memoryCache.setObject(thumbnailData as NSData, forKey: key as NSString)
         return thumbnailData
     }
 

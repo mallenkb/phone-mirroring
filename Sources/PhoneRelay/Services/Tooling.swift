@@ -197,6 +197,8 @@ enum Tooling {
             drainGroup.leave()
         }
 
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         do {
             try process.run()
         } catch {
@@ -209,13 +211,8 @@ enum Tooling {
         }
 
         let timeout: TimeInterval = overrideTimeout ?? (name == "adb" ? 5 : 30)
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
-
         var timedOut = false
-        if process.isRunning {
+        if exited.wait(timeout: .now() + timeout) == .timedOut && process.isRunning {
             timedOut = true
             process.terminate()
             Thread.sleep(forTimeInterval: 0.1)
@@ -251,7 +248,8 @@ enum Tooling {
     static func runDataResult(
         _ name: String,
         arguments: [String],
-        timeout overrideTimeout: TimeInterval? = nil
+        timeout overrideTimeout: TimeInterval? = nil,
+        standardInput: FileHandle? = nil
     ) -> DataRunResult {
         if name == "adb" { ADBController.prepareDirectToolingCommand(arguments) }
         guard let path = toolPath(named: name) else {
@@ -264,6 +262,7 @@ enum Tooling {
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
         process.environment = processEnvironment(for: name)
+        if let standardInput { process.standardInput = standardInput }
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
@@ -283,6 +282,8 @@ enum Tooling {
             drainGroup.leave()
         }
 
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         do {
             try process.run()
         } catch {
@@ -293,13 +294,8 @@ enum Tooling {
         }
 
         let timeout: TimeInterval = overrideTimeout ?? (name == "adb" ? 5 : 30)
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
-
         var timedOut = false
-        if process.isRunning {
+        if exited.wait(timeout: .now() + timeout) == .timedOut && process.isRunning {
             timedOut = true
             process.terminate()
             Thread.sleep(forTimeInterval: 0.1)

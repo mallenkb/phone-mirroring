@@ -44,7 +44,16 @@ final class MirrorSession {
     private var startupTask: Task<Void, Error>?
     private var stream: ScrcpyVideoStream?
     private var audioPlayer: MirrorAudioPlayer?
-    private var decoder = MirrorVideoDecoder(codec: .h264)
+    private static var refreshCache: [String: (expires: TimeInterval, rates: [Int])] = [:]
+    private static var tuning: [String: MirrorTuning] = [:]
+    private var tuningKey: String?
+    private var delivery: MirrorFrameDelivery?
+    private var performanceTask: Task<Void, Never>?
+    private var visibilityTask: Task<Void, Never>?
+    private let launchTime = ProcessInfo.processInfo.systemUptime
+    private var videoSuspended = false
+    private var streamFPS = 60
+    private var lastPresentation: TimeInterval = 0
     /// The format this session asked the phone for, fixed when it starts.
     var videoSelection = MirrorVideoSelection()
     var videoSupportStore = MirrorVideoSupportStore()
@@ -131,28 +140,42 @@ final class MirrorSession {
             maxFps = preferredMaxFps
             Logger.log("User-selected mirror max_fps=\(maxFps) serial=\(serial ?? "default")")
         } else {
-            maxFps = await Self.resolvedAutomaticMaxFps(serial: serial)
+            maxFps = await resolvedAutomaticMaxFps(serial: serial)
         }
+        let wireless = AppModel.isWirelessTransport(serial: serial, network: model?.selectedDevice.network ?? "")
+        let adapt = wireless && UserDefaults.standard.bool(forKey: MirrorTuning.key)
+        let configuredSize = model?.mirrorMaxSize ?? 1600
+        let configuredRate = model?.mirrorBitRateMbps ?? 8
+        if adapt, let id = geometryPhoneID {
+            tuningKey = "\(id):\(configuredSize):\(configuredRate):\(maxFps)"
+        }
+        let policy = tuningKey.flatMap { Self.tuning[$0] } ?? MirrorTuning()
         let videoSelection = await MirrorVideoSelection.resolve(
             format: model?.mirrorVideoFormat ?? .automatic,
             serial: serial,
-            isWireless: AppModel.isWirelessTransport(serial: serial, network: model?.selectedDevice.network ?? ""),
-            store: videoSupportStore
+            isWireless: wireless,
+            store: videoSupportStore,
+            preferProvenHEVC: adapt && policy.prefersHEVC
         )
         guard !Task.isCancelled, !didStop, !isStopping else { return }
         self.videoSelection = videoSelection
         let decoder = MirrorVideoDecoder(codec: videoSelection.codec)
-        self.decoder = decoder
+        streamFPS = maxFps
+        let delivery = MirrorFrameDelivery { [weak self] in self?.framesReady() }
+        self.delivery = delivery
         Logger.log("MirrorSession audio enabled=\(audioEnabled) serial=\(serial ?? "default")")
         let stream = ScrcpyVideoStream(port: localPort, expectsAudio: audioEnabled)
         // The server parses bits per second as a signed Java int.
-        let requestedMbps = max(1, model?.mirrorBitRateMbps ?? 8)
+        let requestedMbps = max(1, configuredRate)
         let bitRateMbps = requestedMbps <= Int(Int32.max) / 1_000_000 ? requestedMbps : 8
+        let thermal = ProcessInfo.processInfo.thermalState
+        let limits = policy.limits(mbps: bitRateMbps, size: configuredSize,
+                                   constrained: adapt && (thermal == .serious || thermal == .critical))
         let host = ScrcpyServerHost(options: ScrcpyServerHost.Options(
             scid: scid,
             localPort: localPort,
-            videoBitRate: UInt32(bitRateMbps) * 1_000_000,
-            maxSize: UInt16(clamping: model?.mirrorMaxSize ?? 1600),
+            videoBitRate: UInt32(limits.mbps) * 1_000_000,
+            maxSize: UInt16(clamping: limits.size),
             maxFps: UInt16(clamping: maxFps),
             audio: audioEnabled,
             videoCodec: videoSelection.codec,
@@ -165,19 +188,12 @@ final class MirrorSession {
             audioPlayer.start()
         }
 
-        stream.onHeader = { [weak self] header in
-            Task { @MainActor in
-                guard let self, !self.didStop, !self.isStopping else { return }
-                self.handleHeader(header)
-            }
-        }
+        stream.onHeader = delivery.header
+        stream.onResize = delivery.resize
         stream.onPacket = { packet in
-            decoder.feed(packet)
-        }
-        stream.onResize = { [weak self] width, height in
-            Task { @MainActor in
-                guard let self, !self.didStop, !self.isStopping else { return }
-                self.handleResize(width: width, height: height)
+            if packet.isConfig || delivery.acceptsVideo {
+                delivery.observePacket(pts: packet.pts)
+                decoder.feed(packet)
             }
         }
         stream.onControl = { [weak self] connection in
@@ -200,12 +216,7 @@ final class MirrorSession {
                 self.stopAfterServerFailure(reason: "stream error")
             }
         }
-        decoder.onSample = { [weak self] sample, isKeyFrame in
-            Task { @MainActor in
-                guard let self, !self.didStop, !self.isStopping else { return }
-                self.handleDecodedSample(sample, isKeyFrame: isKeyFrame)
-            }
-        }
+        decoder.onSample = delivery.submit
 
         do {
             try stream.start()
@@ -259,6 +270,18 @@ final class MirrorSession {
         didStop = true
         Logger.log("MirrorSession stopping reason=\(reason) serial=\(serial ?? "none")")
 
+        performanceTask?.cancel()
+        visibilityTask?.cancel()
+        windowController?.renderView.cancelDisplayTick()
+        delivery?.stop()
+        if let stats = delivery?.summary {
+            Logger.local("Mirror delivery " + stats.text)
+            if let key = tuningKey, let fraction = stats.lateFraction, !didFailOnVideoFormat {
+                if Self.tuning.count >= 32 && Self.tuning[key] == nil { Self.tuning.removeAll() }
+                Self.tuning[key, default: MirrorTuning()].observe(codec: videoSelection.codec, lateFraction: fraction)
+            }
+        }
+        delivery = nil
         startupTask?.cancel()
         startupTask = nil
         geometryTask?.cancel()
@@ -281,6 +304,8 @@ final class MirrorSession {
         firstFrameDeadlineTask?.cancel()
         firstFrameDeadlineTask = nil
         screenOffDeadline = nil
+        moveTask?.cancel()
+        pendingMove = nil
         controlChannel?.close()
         controlChannel = nil
         stream?.stop()
@@ -375,10 +400,23 @@ final class MirrorSession {
         return max(1, min(phoneMax, macRefreshRate))
     }
 
-    private static func resolvedAutomaticMaxFps(serial: String?) async -> Int {
-        let androidRates = await androidRefreshRates(serial: serial)
-        let macRefresh = currentMacRefreshRate()
-        let maxFps = automaticMirrorMaxFps(
+    private func resolvedAutomaticMaxFps(serial: String?) async -> Int {
+        let now = ProcessInfo.processInfo.systemUptime
+        let androidRates: [Int]
+        if let id = geometryPhoneID, let cached = Self.refreshCache[id], cached.expires > now {
+            androidRates = cached.rates
+        } else {
+            androidRates = await Self.androidRefreshRates(serial: serial)
+            if let id = geometryPhoneID, !androidRates.isEmpty {
+                Self.refreshCache = Self.refreshCache.filter { $0.value.expires > now }
+                Self.refreshCache[id] = (now + 600, androidRates)
+            }
+        }
+        let screen = hostWindow?.screen ?? launchFrame.flatMap { frame in
+            NSScreen.screens.first { $0.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) }
+        } ?? NSScreen.main
+        let macRefresh = Self.currentMacRefreshRate(screen)
+        let maxFps = Self.automaticMirrorMaxFps(
             androidRefreshRates: androidRates,
             macRefreshRate: macRefresh
         )
@@ -398,11 +436,11 @@ final class MirrorSession {
         }.value
     }
 
-    private static func currentMacRefreshRate() -> Int? {
-        if let screenMax = NSScreen.main?.maximumFramesPerSecond, screenMax > 0 {
+    private static func currentMacRefreshRate(_ screen: NSScreen?) -> Int? {
+        if let screenMax = screen?.maximumFramesPerSecond, screenMax > 0 {
             return screenMax
         }
-        guard let screenNumber = NSScreen.main?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+        guard let screenNumber = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
             return nil
         }
         let displayID = CGDirectDisplayID(screenNumber.uint32Value)
@@ -529,12 +567,50 @@ final class MirrorSession {
         isIdleTimerWaitingForMirrorUse = true
     }
 
+    private var swipePoint: CGPoint?
+    private var ignoreSwipeMomentum = false
+    private var dragging = false
+    private var pendingMove: CGPoint?
+    private var moveTask: Task<Void, Never>?
+    private var lastMove: UInt64 = 0
+
+    // Coalesce only sub-4ms moves. Always flush the last position before up.
+    private func sendMove(_ point: CGPoint) {
+        pendingMove = point
+        let elapsed = DispatchTime.now().uptimeNanoseconds - lastMove
+        if elapsed >= 4_000_000 { flushMove(); return }
+        guard moveTask == nil else { return }
+        moveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000 - elapsed)
+            guard !Task.isCancelled else { return }
+            self?.flushMove()
+        }
+    }
+
+    private func flushMove() {
+        moveTask?.cancel()
+        moveTask = nil
+        guard let point = pendingMove else { return }
+        pendingMove = nil
+        lastMove = DispatchTime.now().uptimeNanoseconds
+        controlChannel?.sendTouch(action: .move, normalized: point, button: ScrcpyControlChannel.buttonPrimary)
+    }
+
+    func endTrackpadSwipe() {
+        guard let point = swipePoint else { return }
+        flushMove()
+        controlChannel?.sendTouch(action: .up, normalized: point)
+        swipePoint = nil
+    }
+
     func forwardPointerEvent(_ event: MirrorRenderView.PointerEvent,
                              in view: MirrorRenderView) {
         guard deviceLockState != .locked else { return }
         guard let controlChannel else { return }
         switch event.kind {
         case .down:
+            endTrackpadSwipe()
+            dragging = true
             recordMirrorActivity()
             model?.noteScreenRecordingTouch(at: event.normalized)
             showRecordingTouch(in: view, at: event.normalized)
@@ -544,14 +620,26 @@ final class MirrorSession {
             recordMirrorActivity()
             model?.noteScreenRecordingTouch(at: event.normalized, isMove: true)
             showRecordingTouch(in: view, at: event.normalized, intensity: 0.7)
-            controlChannel.sendTouch(action: .move, normalized: event.normalized,
-                                     button: ScrcpyControlChannel.buttonPrimary)
+            sendMove(event.normalized)
         case .up:
+            dragging = false
+            flushMove()
             recordMirrorActivity()
             controlChannel.sendTouch(action: .up, normalized: event.normalized)
         case .moved:
             break // not a touch event on Android; ignore
         case .scroll:
+            guard !dragging else { return }
+            if event.phase.contains(.began) || event.phase.contains(.mayBegin) {
+                endTrackpadSwipe()
+                ignoreSwipeMomentum = false
+            }
+            if !event.phase.intersection([.ended, .cancelled]).isEmpty {
+                endTrackpadSwipe()
+                return
+            }
+            if !event.momentum.isEmpty && ignoreSwipeMomentum { return }
+            guard event.scrollDX != 0 || event.scrollDY != 0 else { return }
             recordMirrorActivity()
             model?.noteScreenRecordingScroll(at: event.normalized)
             showRecordingTouch(in: view, at: event.normalized, intensity: 0.92)
@@ -567,7 +655,19 @@ final class MirrorSession {
                 speedPercent: scrollSpeedPercent,
                 feel: scrollFeel
             )
-            if Self.shouldUseHorizontalTrackpadSwipe(deltaX: deltaX, deltaY: deltaY) {
+            if !event.phase.isEmpty && (swipePoint != nil ||
+                    (abs(deltaX) >= 0.5 && abs(deltaX) > abs(deltaY) * 1.4)) {
+                if swipePoint == nil {
+                    ignoreSwipeMomentum = true
+                    controlChannel.sendTouch(action: .down, normalized: event.normalized,
+                                             button: ScrcpyControlChannel.buttonPrimary)
+                }
+                var point = swipePoint ?? event.normalized
+                point.x = min(1, max(0, point.x - deltaX / 420))
+                swipePoint = point
+                sendMove(point)
+            } else if event.phase.isEmpty && event.momentum.isEmpty &&
+                Self.shouldUseHorizontalTrackpadSwipe(deltaX: deltaX, deltaY: deltaY) {
                 controlChannel.sendHorizontalTrackpadSwipe(normalized: event.normalized, deltaX: deltaX)
             } else {
                 controlChannel.sendScroll(normalized: event.normalized, deltaX: deltaX, deltaY: deltaY)
@@ -676,6 +776,93 @@ final class MirrorSession {
         startFirstFrameDeadlineIfNeeded()
     }
 
+    func showPerformance(_ enabled: Bool) {
+        performanceTask?.cancel()
+        windowController?.renderView.setPerformanceText(nil)
+        guard enabled, let delivery, !videoSuspended else { return }
+        var start = ProcessInfo.processInfo.systemUptime
+        var previous = delivery.counters
+        performanceTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self, let view = self.windowController?.renderView else { return }
+                let current = delivery.counters
+                let now = ProcessInfo.processInfo.systemUptime
+                let fps = Double(current.frames - previous.frames) / max(0.001, now - start)
+                let count = current.deliveries - previous.deliveries
+                let wait = (current.queueTime - previous.queueTime) * 1000 / Double(max(1, count))
+                let delay = count > 0 ? String(format: "%.1f ms", wait) : "idle"
+                view.setPerformanceText("  \(self.videoSelection.codec.title)  ·  \(Int(fps.rounded())) fps  ·  Queue \(delay)  ·  \(current.skipped) skipped  ")
+                start = now
+                previous = current
+            }
+        }
+    }
+
+    func updateVisibility(_ visible: Bool) {
+        visibilityTask?.cancel()
+        if visible {
+            let wasSuspended = videoSuspended
+            videoSuspended = false
+            if wasSuspended { showPerformance(UserDefaults.standard.bool(forKey: MirrorTuning.showStatsKey)) }
+            delivery?.setSuspended(false)
+            return
+        }
+        // Ignore transient occlusion during presentation and fullscreen changes.
+        visibilityTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled, let self, !self.didStop,
+                  self.controlChannel != nil, self.windowController != nil,
+                  self.model?.isRecording != true else { return }
+            self.windowController?.renderView.cancelDisplayTick()
+            self.showPerformance(false)
+            self.videoSuspended = true
+            self.delivery?.setSuspended(true)
+        }
+    }
+
+    private func framesReady() {
+        guard !didStop, !isStopping else { return }
+        // Keep first frames and normal arrivals immediate. Only wait for a
+        // screen tick when oversupplying the current screen or decoder.
+        if #available(macOS 14.0, *), let view = windowController?.renderView,
+           !videoSuspended, let screen = view.window?.screen {
+            let hz = max(1, screen.maximumFramesPerSecond)
+            let elapsed = ProcessInfo.processInfo.systemUptime - lastPresentation
+            let overproducing = streamFPS > hz && elapsed < 0.85 / Double(hz)
+            if overproducing || !view.sampleBufferDisplayLayer.isReadyForMoreMediaData {
+                view.onNextDisplayTick { [weak self] in self?.drainFrames() }
+                return
+            }
+        }
+        drainFrames()
+    }
+
+    private func drainFrames() {
+        guard let batch = delivery?.take() else { return }
+        if !batch.frames.isEmpty { lastPresentation = ProcessInfo.processInfo.systemUptime }
+        deliver(batch)
+    }
+
+    private func deliver(_ batch: MirrorFrameDelivery.Batch) {
+        guard !didStop, !isStopping else { return }
+        if let header = batch.header { handleHeader(header) }
+        if let (w, h) = batch.size { handleResize(width: w, height: h) }
+        guard !didStop, !isStopping, !videoSuspended else { return }
+        if batch.needsReset { controlChannel?.resetVideo() }
+        for (index, frame) in batch.frames.enumerated() {
+            guard !didStop, !isStopping else { return }
+            // Decode stale references but present just the newest picture of a burst.
+            if index + 1 < batch.frames.count, windowController != nil,
+               let attachments = CMSampleBufferGetSampleAttachmentsArray(frame.sample, createIfNecessary: true) {
+                let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+                CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_DoNotDisplay).toOpaque(),
+                                     Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+            }
+            handleDecodedSample(frame.sample, isKeyFrame: frame.key)
+        }
+    }
+
     private func handleDecodedSample(_ sample: CMSampleBuffer, isKeyFrame: Bool) {
         if let windowController {
             if videoSelection.codec == .h265,
@@ -691,6 +878,7 @@ final class MirrorSession {
 
         guard streamWidth > 0, streamHeight > 0, let model else { return }
         firstPictureAt = Date()
+        Logger.local("Mirror first sample ms=\(Int((ProcessInfo.processInfo.systemUptime - launchTime) * 1000))")
         firstFrameDeadlineTask?.cancel()
         firstFrameDeadlineTask = nil
         let deviceName = streamDeviceName
@@ -710,6 +898,7 @@ final class MirrorSession {
             }
         )
         windowController = controller
+        showPerformance(UserDefaults.standard.bool(forKey: MirrorTuning.showStatsKey))
         scheduleAutomaticScreenOffIfNeeded()
         startDeviceLockMonitoringIfNeeded()
         controller.show()
@@ -755,6 +944,7 @@ final class MirrorSession {
             stop(reason: "invalid resize")
             return
         }
+        endTrackpadSwipe()
         streamWidth = width
         streamHeight = height
         Logger.log("MirrorSession resize: \(width)x\(height)")
@@ -908,6 +1098,11 @@ final class MirrorSession {
 
     private func applyDeviceLockState(_ state: AndroidDeviceLockState) {
         guard state != .unknown, state != deviceLockState else { return }
+        if state == .locked {
+            endTrackpadSwipe()
+            dragging = false
+            pendingMove = nil
+        }
         deviceLockState = state
         Logger.log("Android device lock state changed: \(state == .locked ? "locked" : "unlocked")")
         windowController?.renderView.setDeviceLocked(state == .locked)

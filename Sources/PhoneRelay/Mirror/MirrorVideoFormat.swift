@@ -150,9 +150,11 @@ struct MirrorVideoSelection: Equatable, Sendable {
         format: MirrorVideoFormat,
         serial: String?,
         isWireless: Bool,
-        store: MirrorVideoSupportStore
+        store: MirrorVideoSupportStore,
+        preferProvenHEVC: Bool = false
     ) async -> MirrorVideoSelection {
-        guard format.needsPhoneSupport(isWireless: isWireless) else { return MirrorVideoSelection() }
+        let enableHEVC = MirrorVideoFormat.automaticUsesH265OverWiFi || preferProvenHEVC
+        guard format.needsPhoneSupport(isWireless: isWireless, automaticUsesH265OverWiFi: enableHEVC) else { return MirrorVideoSelection() }
         // Without an identity a failure could not be remembered, and the
         // fallback would retry H.265 forever.
         guard let phoneID = await offMain({ hardwareSerial(serial: serial) }) else {
@@ -165,7 +167,8 @@ struct MirrorVideoSelection: Equatable, Sendable {
             if phone.h265Encoder != nil { store[phoneID] = phone }
         }
         let macHasHardware = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
-        let codec = format.codec(isWireless: isWireless, phone: phone, macHasH265Hardware: macHasHardware)
+        let codec = format.codec(isWireless: isWireless, phone: phone, macHasH265Hardware: macHasHardware,
+                                 automaticUsesH265OverWiFi: enableHEVC)
         Logger.log("Video format setting=\(format.rawValue) using=\(codec.rawValue) wireless=\(isWireless) phoneH265=\(phone.h265Encoder?.rawValue ?? "unknown") failedBefore=\(phone.h265Failed) macH265Hardware=\(macHasHardware)")
         return MirrorVideoSelection(codec: codec, phoneID: phoneID)
     }
@@ -219,6 +222,9 @@ extension AppModel {
     var mirrorVideoFormatSummary: String {
         switch mirrorVideoFormat {
         case .automatic:
+            if UserDefaults.standard.bool(forKey: MirrorTuning.key) {
+                return "Uses H.264 unless past sessions on this phone show fewer delays with hardware H.265 over Wi-Fi."
+            }
             return MirrorVideoFormat.automaticUsesH265OverWiFi
                 ? "Uses H.265 over Wi-Fi when your phone and Mac both support it, and H.264 otherwise."
                 : "Uses H.264, which works with every phone."

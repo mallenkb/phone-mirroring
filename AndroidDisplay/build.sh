@@ -9,9 +9,9 @@ PLATFORM="$SDK/platforms/android-36/android.jar"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 cd "$ROOT"
-javac --release 11 -classpath "$PLATFORM" -d "$WORK" AndroidDisplay/DisplayGeometry.java
-"$SDK/build-tools/36.0.0/d8" --release --min-api 31 --lib "$PLATFORM" \
-    --output "$WORK/DisplayGeometry.jar" "$WORK/com/mallenkb/phonerelay/DisplayGeometry.class"
+javac --release 11 -classpath "$PLATFORM" -d "$WORK" AndroidDisplay/DisplayGeometry.java AndroidDisplay/Preview.java
+"$SDK/build-tools/36.0.0/d8" --release --min-api 28 --lib "$PLATFORM" \
+    --output "$WORK/DisplayGeometry.jar" "$WORK/com/mallenkb/phonerelay/DisplayGeometry.class" "$WORK/com/mallenkb/phonerelay/Preview.class"
 RESOURCE="Sources/PhoneRelay/Resources/DisplayGeometry.jar"
 cp "$WORK/DisplayGeometry.jar" "$RESOURCE"
 MANIFEST="scripts/release-artifacts.sha256"

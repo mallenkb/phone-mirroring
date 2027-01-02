@@ -2594,12 +2594,17 @@ extension AppModel {
     /// decisions (manual-disconnect stickiness, pins, cooldowns) stay in the
     /// loop itself — waking early only changes *when* the next poll runs.
     func deviceWatcherSleep(nanoseconds: UInt64) async {
+        // USB attachment, network changes and explicit reopen still wake the
+        // watcher immediately. Keep live mirror loss detection unchanged.
+        let dormant = !isMirroring && !isPairing && !isActivelyConnecting &&
+            (isPhoneWindowClosed || isEveryReconnectCandidateParked)
+        let delay = dormant ? max(nanoseconds, 5_000_000_000) : nanoseconds
         deviceWatcherSleepGeneration += 1
         let generation = deviceWatcherSleepGeneration
         await withCheckedContinuation { continuation in
             deviceWatcherWakeContinuation = continuation
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: nanoseconds)
+                try? await Task.sleep(nanoseconds: delay)
                 guard let self, self.deviceWatcherSleepGeneration == generation else { return }
                 self.wakeDeviceWatcher()
             }

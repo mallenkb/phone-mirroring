@@ -4,7 +4,7 @@ import CoreMedia
 import SwiftUI
 
 /// An NSView whose backing layer is an `AVSampleBufferDisplayLayer`. The
-/// MirrorSession enqueues each decoded `CMSampleBuffer` and the view paints
+/// MirrorSession enqueues each compressed `CMSampleBuffer` and the view paints
 /// the latest frame at display refresh rate, in-process — no AX dance, no
 /// second NSWindow.
 ///
@@ -19,6 +19,8 @@ final class MirrorRenderView: NSView {
         var normalized: CGPoint
         var scrollDX: CGFloat
         var scrollDY: CGFloat
+        var phase: NSEvent.Phase = []
+        var momentum: NSEvent.Phase = []
     }
 
     let sampleBufferDisplayLayer = AVSampleBufferDisplayLayer()
@@ -30,6 +32,73 @@ final class MirrorRenderView: NSView {
     private let lockedView = MirrorLockedView()
     private var aspect: CGSize = .zero
     private var trackingArea: NSTrackingArea?
+    private var performanceLabel: NSTextField?
+
+    func setPerformanceText(_ text: String?) {
+        guard let text else {
+            performanceLabel?.removeFromSuperview()
+            performanceLabel = nil
+            return
+        }
+        if performanceLabel == nil {
+            let label = MirrorPerformanceLabel(labelWithString: "")
+            label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            label.alignment = .center
+            label.textColor = .white
+            label.backgroundColor = NSColor.black.withAlphaComponent(0.78)
+            label.drawsBackground = true
+            label.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(label, positioned: .below, relativeTo: lockedView)
+            NSLayoutConstraint.activate([
+                label.centerXAnchor.constraint(equalTo: centerXAnchor),
+                label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+                label.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor),
+                label.heightAnchor.constraint(equalToConstant: 20)
+            ])
+            performanceLabel = label
+        }
+        performanceLabel?.stringValue = text
+    }
+
+    private var tickAction: (() -> Void)?
+    private var invalidateTick: (() -> Void)?
+    private var tickFallback: DispatchWorkItem?
+
+    @available(macOS 14.0, *)
+    func onNextDisplayTick(_ action: @escaping () -> Void) {
+        guard tickAction == nil else { return }
+        tickAction = action
+        if invalidateTick == nil {
+            let link = displayLink(target: self, selector: #selector(displayTick(_:)))
+            link.add(to: .main, forMode: .common)
+            invalidateTick = { link.invalidate() }
+        }
+        // Occluded windows may stop receiving display callbacks.
+        let fallback = DispatchWorkItem { [weak self] in self?.finishDisplayTick() }
+        tickFallback = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025, execute: fallback)
+    }
+
+    @available(macOS 14.0, *)
+    @objc private func displayTick(_ link: CADisplayLink) {
+        if tickAction == nil { cancelDisplayTick() } else { finishDisplayTick() }
+    }
+
+    private func finishDisplayTick() {
+        tickFallback?.cancel()
+        tickFallback = nil
+        let action = tickAction
+        tickAction = nil
+        action?()
+    }
+
+    func cancelDisplayTick() {
+        invalidateTick?()
+        invalidateTick = nil
+        tickFallback?.cancel()
+        tickFallback = nil
+        tickAction = nil
+    }
     private var hasRenderedFirstFrame = false
     private var firstFrameReadyToDisplay = false
     private var loadingStartedAt = Date()
@@ -137,6 +206,7 @@ final class MirrorRenderView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil { cancelDisplayTick() }
         window?.makeFirstResponder(self)
         updateVideoLayerFrame()
     }
@@ -152,7 +222,8 @@ final class MirrorRenderView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
+        // inVisibleRect follows the view through live resize.
+        guard trackingArea == nil else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseMoved, .activeAlways, .inVisibleRect],
@@ -242,10 +313,14 @@ final class MirrorRenderView: NSView {
     }
 
     func updateVideoLayerFrame() {
+        let frame = fitsFullscreen ? bounds : renderedVideoRect
+        let gravity: AVLayerVideoGravity = fitsFullscreen ? .resizeAspect : .resize
+        guard sampleBufferDisplayLayer.frame != frame || sampleBufferDisplayLayer.videoGravity != gravity
+                || touchOverlayLayer.frame != bounds else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        sampleBufferDisplayLayer.videoGravity = fitsFullscreen ? .resizeAspect : .resize
-        sampleBufferDisplayLayer.frame = fitsFullscreen ? bounds : renderedVideoRect
+        sampleBufferDisplayLayer.videoGravity = gravity
+        sampleBufferDisplayLayer.frame = frame
         touchOverlayLayer.frame = bounds
         CATransaction.commit()
     }
@@ -369,11 +444,11 @@ final class MirrorRenderView: NSView {
     }
     override func mouseMoved(with event: NSEvent) {
         onMouseMoved?(event)
-        emit(event, kind: .moved)
     }
     override func scrollWheel(with event: NSEvent) {
         guard !isShowingDeviceLocked else { return }
-        guard let point = normalizedPoint(for: event) else { return }
+        let ending = !event.phase.intersection([.ended, .cancelled]).isEmpty
+        guard let point = normalizedPoint(for: event) ?? (ending ? .zero : nil) else { return }
         let deltas = Self.deviceScrollDeltas(
             deltaX: event.scrollingDeltaX,
             deltaY: event.scrollingDeltaY,
@@ -383,7 +458,9 @@ final class MirrorRenderView: NSView {
             kind: .scroll,
             normalized: point,
             scrollDX: deltas.x,
-            scrollDY: deltas.y
+            scrollDY: deltas.y,
+            phase: event.phase,
+            momentum: event.momentumPhase
         ))
     }
     override func keyDown(with event: NSEvent) {
@@ -746,4 +823,8 @@ private final class LoadingProgressTextView: NSView {
     private func updateProgress() {
         fillExtentConstraint?.constant = bounds.height * progress
     }
+}
+
+private final class MirrorPerformanceLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

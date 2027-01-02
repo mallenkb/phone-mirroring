@@ -80,6 +80,7 @@ final class NotificationForwarder {
     private var iconAttachmentCache: [String: URL] = [:]
     private var sourceIconCache: [String: URL] = [:]
     private var iconResolutionTasks: [UUID: Task<Void, Never>] = [:]
+    private var iconRetryAfter: [String: Date] = [:]
     private var resolvingIconKeys: Set<String> = []
     private var deliveryGeneration: UInt64 = 0
 
@@ -220,13 +221,7 @@ final class NotificationForwarder {
     private func post(_ entry: Entry, serial: String?) {
         let pkg = entry.pkg
 
-        // The source-app icon + composed badge come from a per-device+package
-        // cache. On a hit this is just a file-exists check, so deliver inline.
-        // On a miss the icon has to be fetched by pulling the app's APK,
-        // unzipping its launcher icon, and compositing the badge — all blocking
-        // work that must NOT run on the main actor. Doing it here froze the whole
-        // UI (window dragging, menus, clicks) for as long as the pull took every
-        // time a notification arrived from an app we hadn't cached yet.
+        // Deliver immediately. Resolve a missing icon on the phone off the main actor.
         guard let serial else {
             postResolved(entry: entry, serial: nil, avatarURL: nil, attachmentURL: nil)
             return
@@ -238,10 +233,11 @@ final class NotificationForwarder {
             return
         }
 
-        // Never delay a message banner behind an APK download. Warm the icon
+        // Never delay a message banner for an icon. Warm the icon
         // cache for future messages without posting this banner a second time.
         postResolved(entry: entry, serial: serial, avatarURL: nil, attachmentURL: nil)
-        guard resolvingIconKeys.insert(cacheKey).inserted else { return }
+        guard resolvingIconKeys.count < 2, (iconRetryAfter[cacheKey] ?? .distantPast) <= Date(),
+              resolvingIconKeys.insert(cacheKey).inserted else { return }
         let taskID = UUID()
         let generation = deliveryGeneration
         let resolutionTask = Task { [weak self] in
@@ -258,6 +254,14 @@ final class NotificationForwarder {
                   self.deliveryGeneration == generation,
                   self.baselineSerial == serial
             else { return }
+            if self.iconRetryAfter.count >= 128 { self.iconRetryAfter.removeAll() }
+            if self.sourceIconCache.count >= 128 {
+                self.sourceIconCache.removeAll()
+                self.iconAttachmentCache.removeAll()
+            }
+            if icons.avatar == nil || icons.attachment == nil {
+                self.iconRetryAfter[cacheKey] = Date().addingTimeInterval(600)
+            }
             if let avatarURL = icons.avatar { self.sourceIconCache[cacheKey] = avatarURL }
             if let attachmentURL = icons.attachment { self.iconAttachmentCache[cacheKey] = attachmentURL }
         }
@@ -415,10 +419,6 @@ final class NotificationForwarder {
         return url
     }
 
-    /// Resolves the raw source-app avatar and the composed badge attachment for a
-    /// package in one shot, pulling the APK at most once (the avatar is the
-    /// badge's own input). Blocking — only call from a detached task, never the
-    /// main actor, or the UI freezes for the duration of the pull.
     private nonisolated static func resolveIcons(pkg: String, serial: String) -> (avatar: URL?, attachment: URL?) {
         guard let avatar = extractSourceIcon(pkg: pkg, serial: serial) else { return (nil, nil) }
         let attachment = composeForwardedIcon(
@@ -446,14 +446,9 @@ final class NotificationForwarder {
 
     // MARK: - App icon attachment
 
-    /// Best-effort *raw* source-app icon: pulls the notifying package's APK and
-    /// extracts its highest-density launcher PNG/WebP to `source-icon`. Used both
-    /// as the communication-notification avatar and as the input to the composed
-    /// fallback badge.
     private nonisolated static func extractSourceIcon(pkg: String, serial: String) -> URL? {
-        guard !pkg.isEmpty, !serial.isEmpty else { return nil }
-        let apkPaths = apkPaths(for: pkg, serial: serial)
-        guard !apkPaths.isEmpty else { return nil }
+        guard isValidSourcePackage(pkg),
+              let png = AndroidDisplayGeometry.preview(.icon, value: pkg, serial: serial) else { return nil }
 
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("PhoneRelayNotificationIcons", isDirectory: true)
@@ -464,17 +459,10 @@ final class NotificationForwarder {
 
         let iconURL = workDir.appendingPathComponent("source-icon")
 
-        for (index, apkPath) in apkPaths.enumerated() {
-            let apkURL = workDir.appendingPathComponent("package-\(index).apk")
-            // The APK is only needed within this iteration; the extracted
-            // `source-icon` next to it is the cache. APKs run tens of
-            // megabytes and nothing else ever removed the pulled copies.
-            defer { try? FileManager.default.removeItem(at: apkURL) }
-            let pull = Tooling.runResult("adb", arguments: ["-s", serial, "pull", apkPath, apkURL.path], timeout: 8)
-            guard pull.succeeded else { continue }
-            if extractLauncherIcon(from: apkURL, to: iconURL) { return iconURL }
-        }
-        return nil
+        do {
+            try png.write(to: iconURL, options: .atomic)
+            return iconURL
+        } catch { return nil }
     }
 
     nonisolated static func extractLauncherIcon(from apkURL: URL, to iconURL: URL) -> Bool {
@@ -488,19 +476,6 @@ final class NotificationForwarder {
         } catch {
             return false
         }
-    }
-
-    private nonisolated static func apkPaths(for pkg: String, serial: String) -> [String] {
-        let result = Tooling.runResult("adb", arguments: ["-s", serial, "shell", "pm", "path", pkg], timeout: 4)
-        guard result.succeeded else { return [] }
-        return result.output
-            .split(whereSeparator: \.isNewline)
-            .compactMap { line -> String? in
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard trimmed.hasPrefix("package:") else { return nil }
-                let path = String(trimmed.dropFirst("package:".count))
-                return path.hasSuffix(".apk") ? path : nil
-            }
     }
 
     private nonisolated static func launcherIconPath(in apkURL: URL) -> String? {

@@ -16,7 +16,7 @@ import VideoToolbox
 /// The codec is fixed for the decoder's lifetime: `feed` runs on the stream
 /// queue, and a session never changes format once it has started.
 final class MirrorVideoDecoder {
-    /// Delivers a decoded sample plus whether it's a keyframe (IDR), so the
+    /// Delivers a compressed sample plus whether it's a keyframe (IDR), so the
     /// renderer can resync on a keyframe after a display-layer flush.
     typealias SampleHandler = (CMSampleBuffer, Bool) -> Void
 
@@ -25,7 +25,6 @@ final class MirrorVideoDecoder {
     /// Latest parameter sets (SPS/PPS, plus VPS for H.265) by NAL type.
     private var parameterSets: [UInt8: Data] = [:]
     private var pendingConfigNALUnits: [Data] = []
-    private var loggedPacketCount = 0
     private var totalSampleCount = 0
 
     var onSample: SampleHandler?
@@ -37,54 +36,33 @@ final class MirrorVideoDecoder {
     /// Feed a scrcpy packet. Config packets refresh parameter sets; media packets
     /// produce a sample buffer.
     func feed(_ packet: ScrcpyVideoStream.VideoPacket) {
-        let nalUnits = Self.extractAnnexBNALUnits(packet.payload)
-        if loggedPacketCount < 8 {
-            loggedPacketCount += 1
-            let firstBytes = packet.payload.prefix(8).map { String(format: "%02x", $0) }.joined(separator: " ")
-            Logger.log("\(codec.title) packet config=\(packet.isConfig) key=\(packet.isKeyFrame) bytes=\(packet.payload.count) nals=\(nalUnits.count) first=\(firstBytes)")
-        }
-        if packet.isConfig {
-            pendingConfigNALUnits = nalUnits
-            for nal in nalUnits {
-                guard let first = nal.first else { continue }
-                let nalType = codec.nalType(firstByte: first)
-                if codec.parameterSetTypes.contains(nalType) {
-                    parameterSets[nalType] = nal
+        let data = packet.payload
+        let ranges = Self.nalRanges(data)
+        var slices: [Range<Int>] = []
+        var changed = false
+        if packet.isConfig { pendingConfigNALUnits.removeAll(keepingCapacity: true) }
+        for range in ranges {
+            let type = codec.nalType(firstByte: data[range.lowerBound])
+            if codec.parameterSetTypes.contains(type) {
+                let set = Data(data[range])
+                if parameterSets[type] != set {
+                    parameterSets[type] = set
+                    changed = true
                 }
-            }
-            rebuildFormatDescription()
-            return
-        }
-
-        // Some scrcpy builds prepend parameter sets to keyframes inline. Strip those
-        // and refresh the format description if they differ.
-        var slices: [Data] = []
-        let mergedNALUnits: [Data]
-        if pendingConfigNALUnits.isEmpty {
-            mergedNALUnits = nalUnits
-        } else {
-            mergedNALUnits = pendingConfigNALUnits + nalUnits
-            pendingConfigNALUnits = []
-        }
-
-        for nal in mergedNALUnits {
-            guard let first = nal.first else { continue }
-            let nalType = codec.nalType(firstByte: first)
-            guard codec.parameterSetTypes.contains(nalType) else {
-                slices.append(nal)
-                continue
-            }
-            if parameterSets[nalType] != nal {
-                parameterSets[nalType] = nal
-                rebuildFormatDescription()
+            } else if packet.isConfig {
+                pendingConfigNALUnits.append(Data(data[range]))
+            } else {
+                slices.append(range)
             }
         }
-        guard !slices.isEmpty, let formatDescription else { return }
-        guard let sample = buildSampleBuffer(slices: slices,
+        if changed || formatDescription == nil { rebuildFormatDescription() }
+        guard !packet.isConfig else { return }
+        let prefix = pendingConfigNALUnits
+        pendingConfigNALUnits = []
+        guard !slices.isEmpty || !prefix.isEmpty, let formatDescription,
+              let sample = buildSampleBuffer(data, prefix: prefix, slices: slices,
                                              isKeyFrame: packet.isKeyFrame,
-                                             format: formatDescription) else {
-            return
-        }
+                                             format: formatDescription) else { return }
         totalSampleCount += 1
         // First few frames for startup visibility, then a periodic heartbeat so
         // we can confirm the stream is still flowing without spamming the log.
@@ -137,24 +115,28 @@ final class MirrorVideoDecoder {
         }
     }
 
-    private func buildSampleBuffer(slices: [Data], isKeyFrame: Bool,
-                                   format: CMVideoFormatDescription) -> CMSampleBuffer? {
-        var avcc = Data()
-        avcc.reserveCapacity(slices.reduce(0) { $0 + 4 + $1.count })
-        for slice in slices {
-            var lenBE = UInt32(slice.count).bigEndian
-            withUnsafeBytes(of: &lenBE) { raw in
-                avcc.append(contentsOf: raw)
-            }
-            avcc.append(slice)
-        }
-
+    // Only parameter sets and out-of-band config survive feed(). Write the
+    // remaining NALs directly into the final Core Media allocation.
+    private func buildSampleBuffer(_ data: Data, prefix: [Data], slices: [Range<Int>],
+                                   isKeyFrame: Bool, format: CMVideoFormatDescription) -> CMSampleBuffer? {
         var blockBuffer: CMBlockBuffer?
-        let bufferSize = avcc.count
-        // Core Media takes ownership on success and frees with the block allocator.
+        let bufferSize = slices.reduce(0) { $0 + 4 + $1.count }
+            + prefix.reduce(0) { $0 + 4 + $1.count }
         guard let memoryBlock = malloc(bufferSize) else { return nil }
-        avcc.withUnsafeBytes { src in
-            memoryBlock.copyMemory(from: src.baseAddress!, byteCount: bufferSize)
+        var cursor = memoryBlock
+        func write(_ bytes: UnsafeRawPointer, count: Int) {
+            var size = UInt32(count).bigEndian
+            withUnsafeBytes(of: &size) { cursor.copyMemory(from: $0.baseAddress!, byteCount: 4) }
+            cursor.advanced(by: 4).copyMemory(from: bytes, byteCount: count)
+            cursor = cursor.advanced(by: 4 + count)
+        }
+        for nal in prefix {
+            nal.withUnsafeBytes { write($0.baseAddress!, count: $0.count) }
+        }
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            for range in slices {
+                write(raw.baseAddress! + (range.lowerBound - data.startIndex), count: range.count)
+            }
         }
         let status = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
@@ -203,47 +185,29 @@ final class MirrorVideoDecoder {
         return sample
     }
 
-    /// Split an Annex-B byte stream into its constituent NAL units (start
-    /// codes stripped). Handles both `0x00000001` and `0x000001` prefixes.
     static func extractAnnexBNALUnits(_ data: Data) -> [Data] {
-        var nals: [Data] = []
-        let count = data.count
-        // Scan the packet in place rather than copying it into a `[UInt8]` first;
-        // each retained NAL is still its own copy (unavoidable — they outlive the
-        // packet), but the extra full-packet copy per frame is gone.
+        nalRanges(data).map { Data(data[$0]) }
+    }
+
+    // Search for the terminal 01, then recognize both Annex-B prefix lengths.
+    private static func nalRanges(_ data: Data) -> [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        let offset = data.startIndex
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            var i = 0
-            var lastStart = -1
-
-            func startCodeLength(at idx: Int) -> Int {
-                if idx + 3 < count && base[idx] == 0 && base[idx + 1] == 0
-                    && base[idx + 2] == 0 && base[idx + 3] == 1 {
-                    return 4
-                }
-                if idx + 2 < count && base[idx] == 0 && base[idx + 1] == 0
-                    && base[idx + 2] == 1 {
-                    return 3
-                }
-                return 0
+            guard raw.count >= 3, let base = raw.baseAddress else { return }
+            var start: Int?
+            var i = 2
+            while i < raw.count, let one = memchr(base + i, 1, raw.count - i) {
+                let end = base.distance(to: UnsafeRawPointer(one))
+                i = end + 1
+                guard raw[end - 1] == 0, raw[end - 2] == 0 else { continue }
+                let longPrefix = end - 3 >= (start ?? 0) && raw[end - 3] == 0
+                let boundary = end - (longPrefix ? 3 : 2)
+                if let start, boundary > start { ranges.append((offset + start)..<(offset + boundary)) }
+                start = i
             }
-
-            while i < count {
-                let codeLen = startCodeLength(at: i)
-                if codeLen > 0 {
-                    if lastStart >= 0, i > lastStart {
-                        nals.append(Data(bytes: base + lastStart, count: i - lastStart))
-                    }
-                    i += codeLen
-                    lastStart = i
-                } else {
-                    i += 1
-                }
-            }
-            if lastStart >= 0 && lastStart < count {
-                nals.append(Data(bytes: base + lastStart, count: count - lastStart))
-            }
+            if let start, start < raw.count { ranges.append((offset + start)..<data.endIndex) }
         }
-        return nals
+        return ranges
     }
 }

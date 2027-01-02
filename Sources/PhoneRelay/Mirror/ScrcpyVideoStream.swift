@@ -407,7 +407,7 @@ final class ScrcpyVideoStream {
             let payloadStart = videoBuffer.index(videoBuffer.startIndex, offsetBy: consumed + 12)
             let payloadEnd = videoBuffer.index(payloadStart, offsetBy: size)
             let payload = videoBuffer[payloadStart..<payloadEnd]
-            let packet = VideoPacket(pts: pts, isConfig: isConfig, isKeyFrame: isKey, payload: Data(payload))
+            let packet = VideoPacket(pts: pts, isConfig: isConfig, isKeyFrame: isKey, payload: payload)
             consumed += 12 + size
             onPacket?(packet)
         }

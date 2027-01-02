@@ -1300,7 +1300,8 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
     private func repositionToolbarWindow() {
         guard let window, let toolbar = toolbarWindow else { return }
         framedChromeView?.phoneCorners = phoneCorners
-        toolbar.setFrame(toolbarVisibleFrame(for: window), display: true)
+        let frame = toolbarVisibleFrame(for: window)
+        if toolbar.frame != frame { toolbar.setFrame(frame, display: true) }
     }
 
     private func toolbarVisibleFrame(for window: NSWindow) -> NSRect {
@@ -1541,9 +1542,11 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
             isPointerInTopZone = true
             return
         }
-        hideWorkItem?.cancel()
+        guard chromeVisible, hideWorkItem?.isCancelled != false else { return }
         let workItem = DispatchWorkItem { [weak self] in
-            guard let self, !self.isDraggingChrome else { return }
+            guard let self else { return }
+            self.hideWorkItem = nil
+            guard !self.isDraggingChrome else { return }
             if self.isPointerInTopZone {
                 self.isPointerInTopZone = true
                 return
@@ -1949,6 +1952,7 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        session?.endTrackpadSwipe()
         guard model.mirrorChromeBarVisibility == .onHover else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isMirrorWindowActiveForChrome else { return }
@@ -1964,6 +1968,18 @@ final class MirrorContentWindowController: NSWindowController, NSWindowDelegate 
         repositionToolbarWindow()
         startRevealMonitoring()
         evaluateRevealZone()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window else { return }
+        let visible = window.occlusionState.contains(.visible)
+        session?.updateVisibility(visible)
+        if visible && !window.isMiniaturized && !isInFullscreen {
+            startRevealMonitoring()
+            evaluateRevealZone()
+        } else {
+            stopRevealMonitoring()
+        }
     }
 
     func windowDidMiniaturize(_ notification: Notification) {

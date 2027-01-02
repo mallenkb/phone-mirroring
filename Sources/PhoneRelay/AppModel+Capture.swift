@@ -854,13 +854,31 @@ extension AppModel {
         }
     }
 
+    // A lane reuses one dot for touches that have finished fading before
+    // the next one starts. Its animation count is independent of clip length.
+    nonisolated static func touchLanes(_ events: [ScreenRecordingTouchTimelineEvent])
+        -> [[ScreenRecordingTouchTimelineEvent]] {
+        var lanes: [[ScreenRecordingTouchTimelineEvent]] = []
+        for event in events {
+            let duration = event.intensity >= 0.9 ? 0.62 : 0.42
+            if let index = lanes.firstIndex(where: { lane in
+                guard let last = lane.last else { return false }
+                return last.intensity == event.intensity && last.seconds + duration < event.seconds
+            }) {
+                lanes[index].append(event)
+            } else { lanes.append([event]) }
+        }
+        return lanes
+    }
+
     nonisolated private static func addTouchIndicatorLayers(
         _ events: [ScreenRecordingTouchTimelineEvent],
         to overlayLayer: CALayer,
         renderSize: CGSize,
         touchSize: ScreenRecordingTouchSize
     ) {
-        for event in events {
+        for lane in touchLanes(events) {
+            guard let event = lane.first, let last = lane.last else { continue }
             let diameter = max(
                 touchSize.minimumDiameter,
                 min(renderSize.width, renderSize.height) * touchSize.recordingDiameterScale
@@ -878,20 +896,34 @@ extension AppModel {
             dot.opacity = 0
             overlayLayer.addSublayer(dot)
 
-            let beginTime = AVCoreAnimationBeginTimeAtZero + event.seconds
+            let fade = event.intensity >= 0.9 ? 0.62 : 0.42
+            let duration = last.seconds - event.seconds + fade
+            var times: [NSNumber] = []
+            var positions: [NSValue] = []
+            var opacities: [Double] = []
+            var scales: [Double] = []
+            for touch in lane {
+                let point = NSValue(point: CGPoint(x: touch.normalizedX * renderSize.width,
+                                                   y: (1 - touch.normalizedY) * renderSize.height))
+                for fraction in [0.0, 0.16, 0.46, 1.0] {
+                    times.append(NSNumber(value: (touch.seconds - event.seconds + fade * fraction) / duration))
+                    positions.append(point)
+                }
+                opacities.append(contentsOf: [0, 0.95 * touch.intensity, 0.62 * touch.intensity, 0])
+                scales.append(contentsOf: [0.34, 0.82, 1.18, 1.62])
+            }
+            let position = CAKeyframeAnimation(keyPath: "position")
+            position.values = positions
             let opacity = CAKeyframeAnimation(keyPath: "opacity")
-            opacity.values = [0, min(1, 0.95 * event.intensity), min(0.72, 0.62 * event.intensity), 0]
-            opacity.keyTimes = [0, 0.16, 0.46, 1]
-
+            opacity.values = opacities
             let scale = CAKeyframeAnimation(keyPath: "transform.scale")
-            scale.values = [0.34, 0.82, 1.18, 1.62]
-            scale.keyTimes = [0, 0.18, 0.48, 1]
-
+            scale.values = scales
+            let animations = [position, opacity, scale]
+            for animation in animations { animation.keyTimes = times }
             let group = CAAnimationGroup()
-            group.animations = [opacity, scale]
-            group.beginTime = beginTime
-            group.duration = event.intensity >= 0.9 ? 0.62 : 0.42
-            group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            group.animations = animations
+            group.beginTime = AVCoreAnimationBeginTimeAtZero + event.seconds
+            group.duration = duration
             group.isRemovedOnCompletion = false
             group.fillMode = .both
             dot.add(group, forKey: "touch-indicator")
