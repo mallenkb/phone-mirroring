@@ -1,32 +1,32 @@
 {
   "assets": [
     {
-      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.51/appcast.xml",
-      "digest": "sha256:93eb4795f41a39bc6c68ed94ec96b58d8c596accb48875666393d3c6faca758c",
+      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.52/appcast.xml",
+      "digest": "sha256:b9c319dce13a3c06f6fd223cded15820bfedc23fe001cbf91aa830894408b2e4",
       "name": "appcast.xml",
       "size": 910
     },
     {
-      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.51/PhoneRelay-1.0.51-update.zip",
-      "digest": "sha256:43ce0fedcdc4c7690a5494808e19abc01715ce256ec1ce75b675901482c77f6c",
-      "name": "PhoneRelay-1.0.51-update.zip",
-      "size": 20619680
+      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.52/PhoneRelay-1.0.52-update.zip",
+      "digest": "sha256:10a3a11ea95800a77d592439092acc355ff01ed62751c4979e2d574031c5d693",
+      "name": "PhoneRelay-1.0.52-update.zip",
+      "size": 20629787
     },
     {
-      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.51/PhoneRelay-1.0.51.dmg",
-      "digest": "sha256:cb8a7cf13499f37dcb80268bcf08e64b9e19d92660e26bceb2af73d6c72b07e7",
-      "name": "PhoneRelay-1.0.51.dmg",
-      "size": 21311001
+      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.52/PhoneRelay-1.0.52.dmg",
+      "digest": "sha256:ffe4ba47b68b1e0ac060620aa9c9edcb7f6b8b2a5dad516b31015d69d7110b28",
+      "name": "PhoneRelay-1.0.52.dmg",
+      "size": 21343836
     },
     {
-      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.51/PhoneRelay-1.0.51.zip",
-      "digest": "sha256:7b537ada24b287f9b59884e4e7648de4ef4c5d1aff26b40808ced197baaf1b10",
-      "name": "PhoneRelay-1.0.51.zip",
-      "size": 20619018
+      "browser_download_url": "https://github.com/mallenkb/phone-mirroring/releases/download/v1.0.52/PhoneRelay-1.0.52.zip",
+      "digest": "sha256:5be82f86881dd906c83fdd0a935b0ebf279f9dc1909abc161c4d2a8bcf5430c1",
+      "name": "PhoneRelay-1.0.52.zip",
+      "size": 20629125
     }
   ],
-  "html_url": "https://github.com/mallenkb/phone-mirroring/releases/tag/v1.0.51",
-  "name": "Phone Relay v1.0.51",
-  "published_at": "2027-01-01T22:28:48Z",
-  "tag_name": "v1.0.51"
+  "html_url": "https://github.com/mallenkb/phone-mirroring/releases/tag/v1.0.52",
+  "name": "Phone Relay v1.0.52",
+  "published_at": "2027-01-02T17:15:51Z",
+  "tag_name": "v1.0.52"
 }
